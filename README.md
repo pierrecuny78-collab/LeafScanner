@@ -2,6 +2,13 @@
 
 Scan de documents et codes : pages, PDF multipage, bibliothèque — tout visible dès l'entrée.
 
+## Version 0.3.0
+- PDF : portrait/paysage, page de garde (titre, catégorie, notes), numéros de page, qualité légère/normale/haute, tailles A3/Legal ajoutées.
+- Pages : dupliquer, filtre pour toutes, pivoter toutes, inverser l'ordre ; filtres Gris doux/Fort contraste/Jauni.
+- Catégories Banque/Assurance/Véhicule/Voyages/Impôts/Contrats ; note et rangement par document.
+- Carnet de codes : recherche, filtres par type, favoris, réseau Wi-Fi reconnu.
+- Fluidité : miniatures échantillonnées avec cache borné, listes paginées, mode calme. Toujours pas d'OCR ni de décodage caméra QR (honnête, aucun envoi serveur).
+
 ## Version 0.2.0
 - Photographier des pages ou importer des images ; document en cours conservé entre les ouvertures.
 - Ordre des pages (monter/descendre), rotation, filtres document (noir et blanc, contraste, clair) appliqués dans le PDF, note par page.

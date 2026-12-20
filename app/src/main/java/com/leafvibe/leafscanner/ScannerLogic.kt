@@ -17,9 +17,9 @@ data class SavedCode(
 )
 
 val ScannerCategories = listOf("Tous", "Favoris", "Documents", "Factures", "Identité", "Santé",
-    "Travail", "École", "Maison", "À trier")
-val PageFilters = listOf("Couleur", "Noir et blanc", "Contraste", "Clair")
-val PageSizes = mapOf("A4" to (595 to 842), "Letter" to (612 to 792), "A5" to (420 to 595))
+    "Travail", "École", "Maison", "Banque", "Assurance", "Véhicule", "Voyages", "Impôts", "Contrats", "À trier")
+val PageFilters = listOf("Couleur", "Noir et blanc", "Contraste", "Clair", "Gris doux", "Fort contraste", "Jauni")
+val PageSizes = mapOf("A4" to (595 to 842), "A3" to (842 to 1191), "Letter" to (612 to 792), "Legal" to (612 to 1008), "A5" to (420 to 595))
 
 fun movePage(pages: List<ScanPage>, index: Int, delta: Int): List<ScanPage> {
     val target = index + delta
@@ -43,6 +43,15 @@ fun pageFilterMatrix(filter: String): FloatArray = when (filter) {
     "Clair" -> floatArrayOf(
         1.12f, 0f, 0f, 0f, 22f, 0f, 1.12f, 0f, 0f, 22f,
         0f, 0f, 1.12f, 0f, 22f, 0f, 0f, 0f, 1f, 0f)
+    "Gris doux" -> floatArrayOf(
+        0.3f, 0.5f, 0.12f, 0f, 16f, 0.3f, 0.5f, 0.12f, 0f, 16f,
+        0.3f, 0.5f, 0.12f, 0f, 16f, 0f, 0f, 0f, 1f, 0f)
+    "Fort contraste" -> floatArrayOf(
+        1.6f, 0f, 0f, 0f, -76f, 0f, 1.6f, 0f, 0f, -76f,
+        0f, 0f, 1.6f, 0f, -76f, 0f, 0f, 0f, 1f, 0f)
+    "Jauni" -> floatArrayOf(
+        1.05f, 0.08f, 0f, 0f, 18f, 0.04f, 0.95f, 0.04f, 0f, 10f,
+        0f, 0.08f, 0.72f, 0f, -14f, 0f, 0f, 0f, 1f, 0f)
     else -> floatArrayOf(
         1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f,
         0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)
@@ -77,3 +86,21 @@ fun documentFileName(name: String, stamp: String): String {
     val clean = normalizeText(name).replace(Regex("[^a-z0-9]+"), "-").trim('-')
     return "LeafScanner_${clean.ifBlank { "document" }}_$stamp.pdf"
 }
+
+fun filterCodes(codes: List<SavedCode>, query: String, type: String): List<SavedCode> =
+    codes.filter { code ->
+        (type == "Tous" || (type == "Favoris" && code.favorite) || code.type == type) &&
+            matchesQuery(query, code.label, code.value, code.type)
+    }.sortedWith(compareByDescending<SavedCode> { it.favorite }.thenByDescending { it.createdAt })
+
+/** Lit un code Wi-Fi au format WIFI:T:WPA;S:NomDuReseau;P:motdepasse;; (affichage seulement). */
+fun parseWifi(value: String): Pair<String, String>? {
+    if (!value.startsWith("WIFI:", ignoreCase = true)) return null
+    fun field(key: String): String =
+        Regex("""$key:((?:\\.|[^;])*)""").find(value)?.groupValues?.get(1)
+            ?.replace("\\;", ";")?.replace("\\\\", "\\") ?: ""
+    val ssid = field("S"); if (ssid.isBlank()) return null
+    return ssid to field("P")
+}
+
+fun totalPages(documents: List<ScanDocument>): Int = documents.sumOf { it.pages }

@@ -85,11 +85,23 @@ private fun decodeSampled(context: Context, uri: String, maxSize: Int): Bitmap? 
     context.contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it, null, opts) }
 } catch (_: Exception) { null }
 
+private object ThumbCache {
+    val cache = object : android.util.LruCache<String, Bitmap>(12 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    }
+}
+
 @Composable
 private fun PageThumb(uri: String, modifier: Modifier) {
     val context = LocalContext.current
-    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(uri) { bitmap = withContext(Dispatchers.IO) { decodeSampled(context, uri, 320) } }
+    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(ThumbCache.cache.get(uri)) }
+    LaunchedEffect(uri) {
+        if (bitmap == null) {
+            val loaded = withContext(Dispatchers.IO) { decodeSampled(context, uri, 256) }
+            if (loaded != null) ThumbCache.cache.put(uri, loaded)
+            bitmap = loaded
+        }
+    }
     val bmp = bitmap
     if (bmp != null) Image(bmp.asImageBitmap(), "Page scannée", modifier, contentScale = ContentScale.Crop)
     else Box(modifier.background(Color(0xFF3A3A3A))) { Text("📄", Modifier.padding(10.dp), color = Color.White) }
@@ -124,6 +136,16 @@ private fun ScannerScreen(sharedText: String) {
     var colorName by remember { mutableStateOf(prefs.getString("color", "Vert feuille") ?: "Vert feuille") }
     var showSettings by remember { mutableStateOf(false) }
     var confirmClearPages by remember { mutableStateOf(false) }
+    var calm by remember { mutableStateOf(prefs.getBoolean("calm", false)) }
+    var landscape by remember { mutableStateOf(prefs.getBoolean("landscape", false)) }
+    var coverPage by remember { mutableStateOf(prefs.getBoolean("coverPage", false)) }
+    var pageNumbers by remember { mutableStateOf(prefs.getBoolean("pageNumbers", true)) }
+    var quality by remember { mutableIntStateOf(prefs.getInt("quality", 1800)) }
+    var codeQuery by remember { mutableStateOf("") }
+    var codeType by remember { mutableStateOf("Tous") }
+    var docLimit by remember { mutableIntStateOf(60) }
+    var editingDocId by remember { mutableStateOf<String?>(null) }
+    var docNoteDraft by remember { mutableStateOf("") }
 
     fun persist() {
         prefs.edit()
@@ -158,7 +180,7 @@ private fun ScannerScreen(sharedText: String) {
     }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) try {
-            val root = JSONObject().put("app", "LeafScanner").put("version", 2)
+            val root = JSONObject().put("app", "LeafScanner").put("version", 3)
                 .put("documents", JSONArray().also { a -> documents.forEach { a.put(docToJson(it)) } })
                 .put("codes", JSONArray().also { a -> codes.forEach { a.put(codeToJson(it)) } })
                 .put("pages", JSONArray().also { a -> pages.forEach { a.put(pageToJson(it)) } })
@@ -195,14 +217,34 @@ private fun ScannerScreen(sharedText: String) {
         if (pages.isEmpty() || busy) return
         busy = true; status = "Création du PDF en arrière-plan…"
         val snapshot = pages; val name = docName.trim(); val cat = docCategory
-        val (pageW, pageH) = PageSizes[pageSize] ?: (595 to 842); val m = margin
+        val (baseW, baseH) = PageSizes[pageSize] ?: (595 to 842)
+        val pageW = if (landscape) baseH else baseW; val pageH = if (landscape) baseW else baseH
+        val m = margin; val q = quality; val cover = coverPage; val numbers = pageNumbers
         Thread {
             var message: String
             try {
                 val pdf = PdfDocument()
                 var written = 0
+                if (cover) {
+                    val coverInfo = PdfDocument.PageInfo.Builder(pageW, pageH, 1).create()
+                    val coverPdfPage = pdf.startPage(coverInfo)
+                    val titlePaint = Paint().apply { textSize = 30f; isFakeBoldText = true }
+                    val bodyPaint = Paint().apply { textSize = 16f }
+                    coverPdfPage.canvas.drawText(name.ifBlank { "Document LeafScanner" }.take(48), 48f, 110f, titlePaint)
+                    coverPdfPage.canvas.drawText("Catégorie : $cat", 48f, 150f, bodyPaint)
+                    coverPdfPage.canvas.drawText("${snapshot.size} page(s) — " +
+                        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date()), 48f, 180f, bodyPaint)
+                    var noteY = 230f
+                    snapshot.forEachIndexed { i, page ->
+                        if (page.note.isNotBlank() && noteY < pageH - 60) {
+                            coverPdfPage.canvas.drawText("Page ${i + 1} : ${page.note.take(70)}", 48f, noteY, bodyPaint)
+                            noteY += 26f
+                        }
+                    }
+                    pdf.finishPage(coverPdfPage)
+                }
                 snapshot.forEachIndexed { index, page ->
-                    val bitmap = decodeSampled(context, page.uri, 1800) ?: return@forEachIndexed
+                    val bitmap = decodeSampled(context, page.uri, q) ?: return@forEachIndexed
                     val matrix = Matrix().apply { if (page.rotation != 0) postRotate(page.rotation.toFloat()) }
                     val rotated = if (page.rotation != 0)
                         Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true) else bitmap
@@ -219,6 +261,10 @@ private fun ScannerScreen(sharedText: String) {
                     val pdfPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, index + 1).create())
                     val scaled = Bitmap.createScaledBitmap(filtered, w, h, true)
                     pdfPage.canvas.drawBitmap(scaled, (pageW - w) / 2f, (pageH - h) / 2f, null)
+                    if (numbers) {
+                        val numPaint = Paint().apply { textSize = 11f }
+                        pdfPage.canvas.drawText("${index + 1} / ${snapshot.size}", pageW - 64f, pageH - 14f, numPaint)
+                    }
                     pdf.finishPage(pdfPage); written++
                     if (scaled !== filtered) scaled.recycle()
                     filtered.recycle(); if (rotated !== bitmap) rotated.recycle(); bitmap.recycle()
@@ -249,7 +295,10 @@ private fun ScannerScreen(sharedText: String) {
         }.start()
     }
 
-    val visibleDocs = filterDocuments(documents, query, category)
+    val visibleDocsAll = remember(documents, query, category) { filterDocuments(documents, query, category) }
+    LaunchedEffect(query, category, calm) { docLimit = if (calm) 24 else 60 }
+    val visibleDocs = visibleDocsAll.take(docLimit)
+    val visibleCodes = remember(codes, codeQuery, codeType) { filterCodes(codes, codeQuery, codeType) }
     val primary = LeafPalette.firstOrNull { it.first == colorName }?.second ?: Color(0xFF28734A)
 
     LeafTheme(primary, dark) {
@@ -261,7 +310,7 @@ private fun ScannerScreen(sharedText: String) {
             ) {
                 item {
                     Text("📄 Numériser et convertir", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    Text("${pages.size} page(s) en cours • ${documents.size} documents • ${codes.size} codes gardés. " +
+                    Text("${pages.size} page(s) en cours • ${documents.size} documents (${totalPages(documents)} pages PDF) • ${codes.size} codes. " +
                         "Le document en cours est conservé même si tu fermes l'application.")
                 }
                 item { CrashJournalSection(context) }
@@ -292,7 +341,8 @@ private fun ScannerScreen(sharedText: String) {
                                 FilterChip(selected = dark, onClick = { dark = true; prefs.edit().putBoolean("dark", true).apply() }, label = { Text("Sombre") })
                             }
                             ChipRow(LeafPalette.map { it.first }, colorName) { colorName = it; prefs.edit().putString("color", it).apply() }
-                            Text("Version 0.2.0 — aucun envoi vers un serveur. La lecture automatique du texte (OCR) et le décodage caméra des QR ne sont pas intégrés : les notes de page et le carnet de codes couvrent le rangement, honnêtement.", style = MaterialTheme.typography.bodySmall)
+                            CalmChip(calm) { calm = it; prefs.edit().putBoolean("calm", it).apply() }
+                            Text("Version 0.3.0 — aucun envoi vers un serveur. La lecture automatique du texte (OCR) et le décodage caméra des QR ne sont pas intégrés proprement sans bibliothèque lourde : les notes de page et le carnet de codes couvrent le rangement, honnêtement.", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -309,6 +359,28 @@ private fun ScannerScreen(sharedText: String) {
                             ChipRow(listOf("Sans marge", "Petite marge", "Grande marge"),
                                 when (margin) { 0 -> "Sans marge"; 48 -> "Grande marge"; else -> "Petite marge" }) {
                                 margin = when (it) { "Sans marge" -> 0; "Grande marge" -> 48; else -> 24 }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                FilterChip(selected = !landscape, onClick = { landscape = false; prefs.edit().putBoolean("landscape", false).apply() }, label = { Text("Portrait") })
+                                FilterChip(selected = landscape, onClick = { landscape = true; prefs.edit().putBoolean("landscape", true).apply() }, label = { Text("Paysage") })
+                                FilterChip(selected = coverPage, onClick = { coverPage = !coverPage; prefs.edit().putBoolean("coverPage", coverPage).apply() }, label = { Text("Page de garde") })
+                                FilterChip(selected = pageNumbers, onClick = { pageNumbers = !pageNumbers; prefs.edit().putBoolean("pageNumbers", pageNumbers).apply() }, label = { Text("Numéros de page") })
+                            }
+                            ChipRow(listOf("Qualité légère", "Qualité normale", "Qualité haute"),
+                                when (quality) { 1200 -> "Qualité légère"; 2400 -> "Qualité haute"; else -> "Qualité normale" }) {
+                                quality = when (it) { "Qualité légère" -> 1200; "Qualité haute" -> 2400; else -> 1800 }
+                                prefs.edit().putInt("quality", quality).apply()
+                            }
+                            if (pages.isNotEmpty()) {
+                                Text("Toutes les pages d'un coup :", style = MaterialTheme.typography.bodySmall)
+                                ChipRow(PageFilters, "") { filter ->
+                                    savePages(pages.map { it.copy(filter = filter) })
+                                    status = "Filtre « $filter » appliqué aux ${pages.size} pages (originaux intacts)."
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    OutlinedButton(onClick = { savePages(pages.map { rotatePage(it, 90) }) }) { Text("Pivoter toutes les pages") }
+                                    OutlinedButton(onClick = { savePages(pages.reversed()) }) { Text("Inverser l'ordre") }
+                                }
                             }
                             Button(onClick = { exportPdf() }, enabled = pages.isNotEmpty() && !busy, modifier = Modifier.fillMaxWidth()) {
                                 Text(if (busy) "Création du PDF…" else "Créer le PDF (${pages.size} pages)")
@@ -339,7 +411,12 @@ private fun ScannerScreen(sharedText: String) {
                                         TextButton(onClick = {
                                             savePages(pages.mapIndexed { i, p -> if (i == index) rotatePage(p, 90) else p })
                                         }) { Text("Pivoter") }
-                                        TextButton(onClick = { savePages(pages.filterIndexed { i, _ -> i != index }) }) { Text("Retirer") }
+                                        TextButton(onClick = {
+                                            val copy = pages.toMutableList(); copy.add(index + 1, page); savePages(copy)
+                                        }) { Text("Dupliquer") }
+                                        TextButton(onClick = {
+                                            savePages(pages.filterIndexed { i, _ -> i != index })
+                                        }) { Text("Retirer") }
                                     }
                                 }
                             }
@@ -356,7 +433,7 @@ private fun ScannerScreen(sharedText: String) {
                         }
                     }
                 }
-                item { SectionTitle("Mes documents PDF (${visibleDocs.size})") }
+                item { SectionTitle("Mes documents PDF (${visibleDocs.size} / ${visibleDocsAll.size})") }
                 item { SearchField(query, { query = it }, "Rechercher un document, une catégorie…") }
                 item { ChipRow(ScannerCategories, category) { category = it } }
                 if (visibleDocs.isEmpty()) item { Text("Aucun document rangé ici. Crée ton premier PDF ci-dessus, il apparaîtra dans cette bibliothèque.") }
@@ -392,13 +469,29 @@ private fun ScannerScreen(sharedText: String) {
                                     } catch (_: Exception) { status = "Partage impossible pour ce document." }
                                 }) { Text("Partager") }
                                 TextButton(onClick = {
+                                    editingDocId = if (editingDocId == doc.id) null else doc.id; docNoteDraft = doc.note
+                                }) { Text("Note / ranger") }
+                                TextButton(onClick = {
                                     saveDocuments(documents.filterNot { it.id == doc.id })
                                     status = "Document retiré de la bibliothèque. Le PDF reste dans Téléchargements/LeafScanner."
                                 }) { Text("Retirer") }
                             }
+                            if (doc.note.isNotBlank()) Text("Note : ${doc.note}", style = MaterialTheme.typography.bodySmall)
+                            if (editingDocId == doc.id) {
+                                OutlinedTextField(docNoteDraft, { docNoteDraft = it }, Modifier.fillMaxWidth(), label = { Text("Note du document") })
+                                ChipRow(ScannerCategories.drop(2), doc.category) { target ->
+                                    saveDocuments(documents.map { if (it.id == doc.id) it.copy(category = target) else it })
+                                    status = "Document rangé dans « $target »."
+                                }
+                                Button(onClick = {
+                                    saveDocuments(documents.map { if (it.id == doc.id) it.copy(note = docNoteDraft.trim()) else it })
+                                    editingDocId = null; status = "Note du document enregistrée."
+                                }) { Text("Enregistrer la note") }
+                            }
                         }
                     }
                 }
+                item { MoreButton(visibleDocs.size, visibleDocsAll.size, calm) { docLimit += if (calm) 24 else 60 } }
                 item {
                     ElevatedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -418,14 +511,19 @@ private fun ScannerScreen(sharedText: String) {
                         }
                     }
                 }
-                items(codes, key = { it.id }) { code ->
+                item { SearchField(codeQuery, { codeQuery = it }, "Rechercher un code…") }
+                item { ChipRow(listOf("Tous", "Favoris", "Lien", "Wi-Fi", "E-mail", "Téléphone", "Code-barres", "Texte"), codeType) { codeType = it } }
+                items(visibleCodes, key = { it.id }) { code ->
                     ElevatedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(code.label, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
                                 Text(code.type, style = MaterialTheme.typography.bodySmall)
                             }
-                            Text(code.value, style = MaterialTheme.typography.bodySmall)
+                            val wifi = parseWifi(code.value)
+                            if (wifi != null) Text("Réseau Wi-Fi : ${wifi.first}" + if (wifi.second.isNotBlank()) " • mot de passe gardé dans le code" else "",
+                                style = MaterialTheme.typography.bodySmall)
+                            else Text(code.value, style = MaterialTheme.typography.bodySmall)
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (code.type == "Lien") Button(onClick = { openExternal(context, code.value) }) { Text("Ouvrir") }
                                 OutlinedButton(onClick = {
@@ -433,6 +531,9 @@ private fun ScannerScreen(sharedText: String) {
                                     clipboard?.setPrimaryClip(ClipData.newPlainText(code.label, code.value))
                                     status = "Code copié."
                                 }) { Text("Copier") }
+                                TextButton(onClick = {
+                                    saveCodes(codes.map { if (it.id == code.id) it.copy(favorite = !it.favorite) else it })
+                                }) { Text(if (code.favorite) "★" else "☆") }
                                 TextButton(onClick = { shareText(context, code.label, code.value) }) { Text("Partager") }
                                 TextButton(onClick = { saveCodes(codes.filterNot { it.id == code.id }) }) { Text("Retirer") }
                             }

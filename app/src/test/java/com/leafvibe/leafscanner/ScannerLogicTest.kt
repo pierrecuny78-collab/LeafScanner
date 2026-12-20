@@ -20,4 +20,14 @@ class ScannerLogicTest {
    assertEquals("Wi-Fi", guessCodeType("WIFI:T:WPA;S:Maison;;"))
    assertEquals("Code-barres", guessCodeType("3017620422003"))
    assertEquals("LeafScanner_facture-edf_20261220.pdf", documentFileName("Facture EDF","20261220")) }
+
+ @Test fun codesWifiAndTotals() {
+   val codes = listOf(SavedCode("1","Maison","WIFI:T:WPA;S:Chez Pierre;P:secret;;","Wi-Fi",favorite=true),
+                      SavedCode("2","Site","https://exemple.fr","Lien"))
+   assertEquals("Chez Pierre" to "secret", parseWifi(codes[0].value))
+   assertNull(parseWifi("https://exemple.fr"))
+   assertEquals(1, filterCodes(codes,"","Favoris").size)
+   assertEquals(1, filterCodes(codes,"maison","Wi-Fi").size)
+   assertEquals(7, totalPages(listOf(ScanDocument("a","A","u",pages=3), ScanDocument("b","B","u",pages=4))))
+   assertEquals(842 to 1191, PageSizes["A3"]); PageFilters.forEach { assertEquals(20, pageFilterMatrix(it).size) } }
 }
