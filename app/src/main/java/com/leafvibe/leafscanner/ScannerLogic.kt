@@ -1,0 +1,79 @@
+package com.leafvibe.leafscanner
+
+data class ScanPage(
+    val uri: String, val rotation: Int = 0, val filter: String = "Couleur",
+    val note: String = ""
+)
+
+data class ScanDocument(
+    val id: String, val name: String, val uri: String, val category: String = "Documents",
+    val pages: Int = 0, val createdAt: Long = 0L, val favorite: Boolean = false,
+    val note: String = ""
+)
+
+data class SavedCode(
+    val id: String, val label: String, val value: String, val type: String = "Texte",
+    val createdAt: Long = 0L, val favorite: Boolean = false
+)
+
+val ScannerCategories = listOf("Tous", "Favoris", "Documents", "Factures", "Identité", "Santé",
+    "Travail", "École", "Maison", "À trier")
+val PageFilters = listOf("Couleur", "Noir et blanc", "Contraste", "Clair")
+val PageSizes = mapOf("A4" to (595 to 842), "Letter" to (612 to 792), "A5" to (420 to 595))
+
+fun movePage(pages: List<ScanPage>, index: Int, delta: Int): List<ScanPage> {
+    val target = index + delta
+    if (index !in pages.indices || target !in pages.indices) return pages
+    val copy = pages.toMutableList()
+    val page = copy.removeAt(index); copy.add(target, page)
+    return copy
+}
+
+fun rotatePage(page: ScanPage, delta: Int): ScanPage =
+    page.copy(rotation = (page.rotation + delta).mod(360))
+
+/** Matrice couleur du filtre document appliqué dans le PDF (original intact). */
+fun pageFilterMatrix(filter: String): FloatArray = when (filter) {
+    "Noir et blanc" -> floatArrayOf(
+        0.33f, 0.59f, 0.11f, 0f, 0f, 0.33f, 0.59f, 0.11f, 0f, 0f,
+        0.33f, 0.59f, 0.11f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)
+    "Contraste" -> floatArrayOf(
+        1.35f, 0f, 0f, 0f, -45f, 0f, 1.35f, 0f, 0f, -45f,
+        0f, 0f, 1.35f, 0f, -45f, 0f, 0f, 0f, 1f, 0f)
+    "Clair" -> floatArrayOf(
+        1.12f, 0f, 0f, 0f, 22f, 0f, 1.12f, 0f, 0f, 22f,
+        0f, 0f, 1.12f, 0f, 22f, 0f, 0f, 0f, 1f, 0f)
+    else -> floatArrayOf(
+        1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f, 0f, 0f,
+        0f, 0f, 1f, 0f, 0f, 0f, 0f, 0f, 1f, 0f)
+}
+
+fun filterDocuments(documents: List<ScanDocument>, query: String, category: String): List<ScanDocument> =
+    documents.filter { doc ->
+        val inCategory = when (category) {
+            "Tous" -> true
+            "Favoris" -> doc.favorite
+            else -> doc.category == category
+        }
+        inCategory && matchesQuery(query, doc.name, doc.category, doc.note)
+    }.sortedWith(compareByDescending<ScanDocument> { it.favorite }.thenByDescending { it.createdAt })
+
+fun mergeDocuments(existing: List<ScanDocument>, incoming: List<ScanDocument>): List<ScanDocument> {
+    val byId = existing.associateBy { it.id }.toMutableMap()
+    incoming.forEach { doc -> if (doc.id !in byId) byId[doc.id] = doc }
+    return byId.values.toList()
+}
+
+fun guessCodeType(value: String): String = when {
+    value.startsWith("http://") || value.startsWith("https://") -> "Lien"
+    value.startsWith("WIFI:", ignoreCase = true) -> "Wi-Fi"
+    value.startsWith("mailto:", ignoreCase = true) || value.contains('@') && value.contains('.') -> "E-mail"
+    value.startsWith("tel:", ignoreCase = true) -> "Téléphone"
+    value.all { it.isDigit() } && value.length in 8..14 -> "Code-barres"
+    else -> "Texte"
+}
+
+fun documentFileName(name: String, stamp: String): String {
+    val clean = normalizeText(name).replace(Regex("[^a-z0-9]+"), "-").trim('-')
+    return "LeafScanner_${clean.ifBlank { "document" }}_$stamp.pdf"
+}
