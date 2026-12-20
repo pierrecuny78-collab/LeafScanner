@@ -1,107 +1,450 @@
 package com.leafvibe.leafscanner
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.pdf.PdfDocument
+import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
-import android.content.ContentValues
-import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import java.io.OutputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val LeafGreen = Color(0xFF28734A)
-private val LeafBrown = Color(0xFF9A704B)
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { ScannerScreen() }
+        CrashGuard.install(this)
+        val shared = if (intent?.action == Intent.ACTION_SEND)
+            intent.getStringExtra(Intent.EXTRA_TEXT) ?: "" else ""
+        setContent { ScannerScreen(shared) }
     }
+}
+
+private fun pageToJson(p: ScanPage) = JSONObject().apply {
+    put("uri", p.uri); put("rotation", p.rotation); put("filter", p.filter); put("note", p.note)
+}
+private fun pageFromJson(o: JSONObject) = ScanPage(
+    o.optString("uri"), o.optInt("rotation"), o.optString("filter", "Couleur"), o.optString("note"))
+private fun docToJson(d: ScanDocument) = JSONObject().apply {
+    put("id", d.id); put("name", d.name); put("uri", d.uri); put("category", d.category)
+    put("pages", d.pages); put("createdAt", d.createdAt); put("favorite", d.favorite); put("note", d.note)
+}
+private fun docFromJson(o: JSONObject) = ScanDocument(
+    o.optString("id", "doc-${System.nanoTime()}"), o.optString("name"), o.optString("uri"),
+    o.optString("category", "Documents"), o.optInt("pages"), o.optLong("createdAt"),
+    o.optBoolean("favorite"), o.optString("note"))
+private fun codeToJson(c: SavedCode) = JSONObject().apply {
+    put("id", c.id); put("label", c.label); put("value", c.value); put("type", c.type)
+    put("createdAt", c.createdAt); put("favorite", c.favorite)
+}
+private fun codeFromJson(o: JSONObject) = SavedCode(
+    o.optString("id", "code-${System.nanoTime()}"), o.optString("label"), o.optString("value"),
+    o.optString("type", "Texte"), o.optLong("createdAt"), o.optBoolean("favorite"))
+
+/** Décodage échantillonné : les grandes photos ne font plus planter l'export. */
+private fun decodeSampled(context: Context, uri: String, maxSize: Int): Bitmap? = try {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it, null, bounds) }
+    var sample = 1
+    while (bounds.outWidth / (sample * 2) >= maxSize || bounds.outHeight / (sample * 2) >= maxSize) sample *= 2
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    context.contentResolver.openInputStream(Uri.parse(uri))?.use { BitmapFactory.decodeStream(it, null, opts) }
+} catch (_: Exception) { null }
+
+@Composable
+private fun PageThumb(uri: String, modifier: Modifier) {
+    val context = LocalContext.current
+    var bitmap by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uri) { bitmap = withContext(Dispatchers.IO) { decodeSampled(context, uri, 320) } }
+    val bmp = bitmap
+    if (bmp != null) Image(bmp.asImageBitmap(), "Page scannée", modifier, contentScale = ContentScale.Crop)
+    else Box(modifier.background(Color(0xFF3A3A3A))) { Text("📄", Modifier.padding(10.dp), color = Color.White) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ScannerScreen() {
+private fun ScannerScreen(sharedText: String) {
     val context = LocalContext.current
-    var pages by remember { mutableStateOf(listOf<Uri>()) }
-    var status by remember { mutableStateOf("Ajoute une ou plusieurs pages pour créer ton PDF.") }
+    val prefs = remember { context.getSharedPreferences("leafscanner_v2", Context.MODE_PRIVATE) }
+
+    fun <T> loadList(key: String, parse: (JSONObject) -> T): List<T> = try {
+        val arr = JSONArray(prefs.getString(key, "[]"))
+        (0 until arr.length()).map { parse(arr.getJSONObject(it)) }
+    } catch (_: Exception) { emptyList() }
+
+    var pages by remember { mutableStateOf(loadList("pages", ::pageFromJson).filter { it.uri.isNotBlank() }) }
+    var documents by remember { mutableStateOf(loadList("documents", ::docFromJson)) }
+    var codes by remember { mutableStateOf(loadList("codes", ::codeFromJson)) }
+    var docName by remember { mutableStateOf("") }
+    var docCategory by remember { mutableStateOf("Documents") }
+    var pageSize by remember { mutableStateOf("A4") }
+    var margin by remember { mutableIntStateOf(24) }
+    var query by remember { mutableStateOf("") }
+    var category by remember { mutableStateOf("Tous") }
+    var status by remember { mutableStateOf("Scanne des pages, range-les, puis crée ton PDF. Tout reste sur ton téléphone, aucun envoi.") }
     var busy by remember { mutableStateOf(false) }
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selected ->
-        if (selected.isNotEmpty()) { pages = pages + selected; status = "${pages.size} page(s) prête(s)." }
+    var pendingUri by remember { mutableStateOf<Uri?>(null) }
+    var codeLabel by remember { mutableStateOf("") }
+    var codeValue by remember { mutableStateOf(sharedText) }
+    var dark by remember { mutableStateOf(prefs.getBoolean("dark", false)) }
+    var colorName by remember { mutableStateOf(prefs.getString("color", "Vert feuille") ?: "Vert feuille") }
+    var showSettings by remember { mutableStateOf(false) }
+    var confirmClearPages by remember { mutableStateOf(false) }
+
+    fun persist() {
+        prefs.edit()
+            .putString("pages", JSONArray().also { a -> pages.forEach { a.put(pageToJson(it)) } }.toString())
+            .putString("documents", JSONArray().also { a -> documents.forEach { a.put(docToJson(it)) } }.toString())
+            .putString("codes", JSONArray().also { a -> codes.forEach { a.put(codeToJson(it)) } }.toString())
+            .apply()
     }
+    fun savePages(list: List<ScanPage>) { pages = list; persist() }
+    fun saveDocuments(list: List<ScanDocument>) { documents = list; persist() }
+    fun saveCodes(list: List<SavedCode>) { codes = list; persist() }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            val added = uris.map { uri ->
+                try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
+                ScanPage(uri.toString())
+            }
+            savePages(pages + added)
+            status = "${added.size} page(s) ajoutée(s). Total : ${pages.size + added.size}."
+        }
+    }
+    val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val uri = pendingUri
+        if (success && uri != null) {
+            savePages(pages + ScanPage(uri.toString()))
+            status = "Page photographiée et ajoutée au document en cours."
+        } else if (uri != null) {
+            try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) { }
+        }
+        pendingUri = null
+    }
+    val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) try {
+            val root = JSONObject().put("app", "LeafScanner").put("version", 2)
+                .put("documents", JSONArray().also { a -> documents.forEach { a.put(docToJson(it)) } })
+                .put("codes", JSONArray().also { a -> codes.forEach { a.put(codeToJson(it)) } })
+                .put("pages", JSONArray().also { a -> pages.forEach { a.put(pageToJson(it)) } })
+            context.contentResolver.openOutputStream(uri)?.use { it.write(root.toString(2).toByteArray()) }
+            status = "Export JSON terminé : ${documents.size} documents, ${codes.size} codes."
+        } catch (e: Exception) { status = "Export impossible : ${e.message}" }
+    }
+    val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) try {
+            val text = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: "{}"
+            val root = JSONObject(text)
+            val docs = root.optJSONArray("documents") ?: JSONArray()
+            val importedDocs = (0 until docs.length()).map { docFromJson(docs.getJSONObject(it)) }
+            saveDocuments(mergeDocuments(documents, importedDocs))
+            val codeArr = root.optJSONArray("codes") ?: JSONArray()
+            val importedCodes = (0 until codeArr.length()).map { codeFromJson(codeArr.getJSONObject(it)) }
+            val known = codes.map { it.id }.toSet()
+            saveCodes(codes + importedCodes.filter { it.id !in known })
+            status = "Import terminé, sans écraser tes données."
+        } catch (_: Exception) { status = "Fichier JSON invalide." }
+    }
+    val textExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
+        if (uri != null) try {
+            val text = buildString {
+                appendLine(docName.ifBlank { "Document LeafScanner" })
+                pages.forEachIndexed { i, page -> appendLine("\n--- Page ${i + 1} ---\n${page.note}") }
+            }
+            context.contentResolver.openOutputStream(uri)?.use { it.write(text.toByteArray()) }
+            status = "Notes des pages exportées en texte."
+        } catch (e: Exception) { status = "Export texte impossible : ${e.message}" }
+    }
+
     fun exportPdf() {
         if (pages.isEmpty() || busy) return
-        busy = true
-        try {
-            val pdf = PdfDocument()
-            pages.forEachIndexed { index, uri ->
-                val bitmap = context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-                if (bitmap != null) {
-                    val scale = minOf(595f / bitmap.width, 842f / bitmap.height)
-                    val width = (bitmap.width * scale).toInt().coerceAtLeast(1)
-                    val height = (bitmap.height * scale).toInt().coerceAtLeast(1)
-                    val page = pdf.startPage(PdfDocument.PageInfo.Builder(595, 842, index + 1).create())
-                    val left = (595 - width) / 2f
-                    val top = (842 - height) / 2f
-                    val scaled = android.graphics.Bitmap.createScaledBitmap(bitmap, width, height, true)
-                    page.canvas.drawBitmap(scaled, left, top, null)
-                    pdf.finishPage(page)
-                    if (scaled !== bitmap) scaled.recycle()
-                    bitmap.recycle()
+        busy = true; status = "Création du PDF en arrière-plan…"
+        val snapshot = pages; val name = docName.trim(); val cat = docCategory
+        val (pageW, pageH) = PageSizes[pageSize] ?: (595 to 842); val m = margin
+        Thread {
+            var message: String
+            try {
+                val pdf = PdfDocument()
+                var written = 0
+                snapshot.forEachIndexed { index, page ->
+                    val bitmap = decodeSampled(context, page.uri, 1800) ?: return@forEachIndexed
+                    val matrix = Matrix().apply { if (page.rotation != 0) postRotate(page.rotation.toFloat()) }
+                    val rotated = if (page.rotation != 0)
+                        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true) else bitmap
+                    val filtered = Bitmap.createBitmap(rotated.width, rotated.height, Bitmap.Config.ARGB_8888)
+                    val paint = Paint().apply {
+                        colorFilter = ColorMatrixColorFilter(ColorMatrix(pageFilterMatrix(page.filter)))
+                        isFilterBitmap = true
+                    }
+                    Canvas(filtered).drawBitmap(rotated, 0f, 0f, paint)
+                    val availW = pageW - 2 * m; val availH = pageH - 2 * m
+                    val scale = minOf(availW.toFloat() / filtered.width, availH.toFloat() / filtered.height)
+                    val w = (filtered.width * scale).toInt().coerceAtLeast(1)
+                    val h = (filtered.height * scale).toInt().coerceAtLeast(1)
+                    val pdfPage = pdf.startPage(PdfDocument.PageInfo.Builder(pageW, pageH, index + 1).create())
+                    val scaled = Bitmap.createScaledBitmap(filtered, w, h, true)
+                    pdfPage.canvas.drawBitmap(scaled, (pageW - w) / 2f, (pageH - h) / 2f, null)
+                    pdf.finishPage(pdfPage); written++
+                    if (scaled !== filtered) scaled.recycle()
+                    filtered.recycle(); if (rotated !== bitmap) rotated.recycle(); bitmap.recycle()
                 }
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.FRANCE).format(Date())
+                val fileName = documentFileName(name, stamp)
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LeafScanner")
+                }
+                val output = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                if (output != null) context.contentResolver.openOutputStream(output)?.use { pdf.writeTo(it) }
+                pdf.close()
+                message = if (output != null && written > 0) {
+                    val doc = ScanDocument("doc-${System.currentTimeMillis()}",
+                        name.ifBlank { "Document du ${SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date())}" },
+                        output.toString(), cat, written, System.currentTimeMillis())
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        saveDocuments(listOf(doc) + documents)
+                    }
+                    "PDF créé dans Téléchargements/LeafScanner : $fileName ($written pages). Il est rangé dans ta bibliothèque ci-dessous."
+                } else "Impossible d'enregistrer le PDF."
+            } catch (e: Exception) {
+                message = "Erreur PDF : ${e.message ?: "inconnue"}. Tes pages sont conservées, réessaie."
             }
-            val name = "LeafScanner_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.FRANCE).format(Date())}.pdf"
-            val values = ContentValues().apply {
-                put(MediaStore.Downloads.DISPLAY_NAME, name)
-                put(MediaStore.Downloads.MIME_TYPE, "application/pdf")
-                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/LeafScanner")
-            }
-            val output = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            if (output != null) context.contentResolver.openOutputStream(output)?.use { pdf.writeTo(it) }
-            pdf.close()
-            status = if (output != null) "PDF créé dans Téléchargements/LeafScanner : $name" else "Impossible d'enregistrer le PDF."
-        } catch (e: Exception) { status = "Erreur PDF : ${e.localizedMessage ?: "inconnue"}" }
-        busy = false
+            android.os.Handler(android.os.Looper.getMainLooper()).post { status = message; busy = false }
+        }.start()
     }
-    MaterialTheme(colorScheme = lightColorScheme(primary = LeafGreen, secondary = LeafBrown)) {
-        Scaffold(topBar = { CenterAlignedTopAppBar(title = { Text("LeafScanner") }) }) { pad ->
-            Column(Modifier.fillMaxSize().padding(pad).padding(18.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("Numériser et convertir", style = MaterialTheme.typography.headlineSmall)
-                Text("Assemble des photos ou images en un document PDF multipage, sans envoyer tes fichiers sur un serveur.")
-                Button(onClick = { picker.launch("image/*") }, modifier = Modifier.fillMaxWidth()) { Text("Ajouter des pages") }
-                OutlinedButton(onClick = { pages = emptyList(); status = "Liste vidée." }, enabled = pages.isNotEmpty(), modifier = Modifier.fillMaxWidth()) { Text("Effacer la sélection") }
-                Text("${pages.size} page(s) sélectionnée(s)", style = MaterialTheme.typography.titleMedium)
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(pages.indices.toList()) { i ->
-                        ElevatedCard(Modifier.fillMaxWidth()) {
-                            Row(Modifier.fillMaxWidth().padding(12.dp), horizontalArrangement = Arrangement.SpaceBetween) {
-                                Text("Page ${i + 1}")
-                                TextButton(onClick = { pages = pages.filterIndexed { index, _ -> index != i } }) { Text("Retirer") }
+
+    val visibleDocs = filterDocuments(documents, query, category)
+    val primary = LeafPalette.firstOrNull { it.first == colorName }?.second ?: Color(0xFF28734A)
+
+    LeafTheme(primary, dark) {
+        Scaffold(topBar = { CenterAlignedTopAppBar(title = { Text("LeafScanner", fontWeight = FontWeight.Bold) }) }) { pad ->
+            LazyColumn(
+                Modifier.fillMaxSize().padding(pad).padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(vertical = 12.dp)
+            ) {
+                item {
+                    Text("📄 Numériser et convertir", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("${pages.size} page(s) en cours • ${documents.size} documents • ${codes.size} codes gardés. " +
+                        "Le document en cours est conservé même si tu fermes l'application.")
+                }
+                item { CrashJournalSection(context) }
+                item {
+                    ActionRow(listOf(
+                        "📷 Photographier une page" to {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Images.Media.DISPLAY_NAME, "LeafScanner_${System.currentTimeMillis()}.jpg")
+                                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/LeafScanner")
+                            }
+                            val uri = try { context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } catch (_: Exception) { null }
+                            if (uri != null) { pendingUri = uri; camera.launch(uri) }
+                            else status = "Impossible de préparer la photo de la page."
+                        },
+                        "＋ Ajouter des pages" to { picker.launch(arrayOf("image/*")) },
+                        "Exporter JSON" to { exportPicker.launch("LeafScanner.json") },
+                        "Importer JSON" to { importPicker.launch(arrayOf("application/json", "text/*")) },
+                        "Réglages" to { showSettings = !showSettings }
+                    ))
+                }
+                if (showSettings) item {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionTitle("Personnalisation")
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(selected = !dark, onClick = { dark = false; prefs.edit().putBoolean("dark", false).apply() }, label = { Text("Clair") })
+                                FilterChip(selected = dark, onClick = { dark = true; prefs.edit().putBoolean("dark", true).apply() }, label = { Text("Sombre") })
+                            }
+                            ChipRow(LeafPalette.map { it.first }, colorName) { colorName = it; prefs.edit().putString("color", it).apply() }
+                            Text("Version 0.2.0 — aucun envoi vers un serveur. La lecture automatique du texte (OCR) et le décodage caméra des QR ne sont pas intégrés : les notes de page et le carnet de codes couvrent le rangement, honnêtement.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                item {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionTitle("Document en cours (${pages.size} pages)")
+                            OutlinedTextField(docName, { docName = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Nom du document (ex. Facture électricité)") }, singleLine = true)
+                            ChipRow(ScannerCategories.drop(2), docCategory) { docCategory = it }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                ChipRow(PageSizes.keys.toList(), pageSize) { pageSize = it }
+                            }
+                            ChipRow(listOf("Sans marge", "Petite marge", "Grande marge"),
+                                when (margin) { 0 -> "Sans marge"; 48 -> "Grande marge"; else -> "Petite marge" }) {
+                                margin = when (it) { "Sans marge" -> 0; "Grande marge" -> 48; else -> 24 }
+                            }
+                            Button(onClick = { exportPdf() }, enabled = pages.isNotEmpty() && !busy, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (busy) "Création du PDF…" else "Créer le PDF (${pages.size} pages)")
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                OutlinedButton(onClick = { textExportPicker.launch("LeafScanner-notes.txt") }, enabled = pages.isNotEmpty()) {
+                                    Text("Exporter les notes (.txt)")
+                                }
+                                TextButton(onClick = { confirmClearPages = true }, enabled = pages.isNotEmpty()) {
+                                    Text("Vider les pages en cours")
+                                }
                             }
                         }
                     }
                 }
-                Button(onClick = { exportPdf() }, enabled = pages.isNotEmpty() && !busy, modifier = Modifier.fillMaxWidth()) {
-                    Text(if (busy) "Création…" else "Créer le PDF")
+                if (pages.isEmpty()) item { Text("Aucune page pour le moment. Photographie un document ou ajoute des images du téléphone.") }
+                itemsIndexed(pages, key = { index, page -> "$index-${page.uri}" }) { index, page ->
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                PageThumb(page.uri, Modifier.width(72.dp).height(96.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Page ${index + 1}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                                    Text("Rotation ${page.rotation}° • filtre ${page.filter}", style = MaterialTheme.typography.bodySmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        TextButton(onClick = { savePages(movePage(pages, index, -1)) }, enabled = index > 0) { Text("↑ Monter") }
+                                        TextButton(onClick = { savePages(movePage(pages, index, 1)) }, enabled = index < pages.lastIndex) { Text("↓ Descendre") }
+                                        TextButton(onClick = {
+                                            savePages(pages.mapIndexed { i, p -> if (i == index) rotatePage(p, 90) else p })
+                                        }) { Text("Pivoter") }
+                                        TextButton(onClick = { savePages(pages.filterIndexed { i, _ -> i != index }) }) { Text("Retirer") }
+                                    }
+                                }
+                            }
+                            ChipRow(PageFilters, page.filter) { filter ->
+                                savePages(pages.mapIndexed { i, p -> if (i == index) p.copy(filter = filter) else p })
+                            }
+                            var note by remember(page.uri, index) { mutableStateOf(page.note) }
+                            OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Note / texte de la page") })
+                            TextButton(onClick = {
+                                savePages(pages.mapIndexed { i, p -> if (i == index) p.copy(note = note.trim()) else p })
+                                status = "Note de la page ${index + 1} enregistrée."
+                            }) { Text("Enregistrer la note") }
+                        }
+                    }
                 }
-                Text(status, style = MaterialTheme.typography.bodySmall)
+                item { SectionTitle("Mes documents PDF (${visibleDocs.size})") }
+                item { SearchField(query, { query = it }, "Rechercher un document, une catégorie…") }
+                item { ChipRow(ScannerCategories, category) { category = it } }
+                if (visibleDocs.isEmpty()) item { Text("Aucun document rangé ici. Crée ton premier PDF ci-dessus, il apparaîtra dans cette bibliothèque.") }
+                items(visibleDocs, key = { it.id }) { doc ->
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(doc.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    saveDocuments(documents.map { if (it.id == doc.id) it.copy(favorite = !it.favorite) else it })
+                                }) { Text(if (doc.favorite) "★" else "☆") }
+                            }
+                            Text("${doc.category} • ${doc.pages} pages • " +
+                                SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date(doc.createdAt)),
+                                style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(onClick = {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW).apply {
+                                            setDataAndType(Uri.parse(doc.uri), "application/pdf")
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) { status = "Aucune application PDF trouvée sur le téléphone." }
+                                }) { Text("Ouvrir le PDF") }
+                                OutlinedButton(onClick = {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "application/pdf"; putExtra(Intent.EXTRA_STREAM, Uri.parse(doc.uri))
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, "Partager le PDF"))
+                                    } catch (_: Exception) { status = "Partage impossible pour ce document." }
+                                }) { Text("Partager") }
+                                TextButton(onClick = {
+                                    saveDocuments(documents.filterNot { it.id == doc.id })
+                                    status = "Document retiré de la bibliothèque. Le PDF reste dans Téléchargements/LeafScanner."
+                                }) { Text("Retirer") }
+                            }
+                        }
+                    }
+                }
+                item {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionTitle("Carnet de codes (QR, codes-barres, liens)")
+                            Text("Garde les codes importants : colle ou tape la valeur, LeafScanner reconnaît le type. Un lien s'ouvre d'un toucher.",
+                                style = MaterialTheme.typography.bodySmall)
+                            OutlinedTextField(codeLabel, { codeLabel = it }, Modifier.fillMaxWidth(), label = { Text("Nom du code") }, singleLine = true)
+                            OutlinedTextField(codeValue, { codeValue = it }, Modifier.fillMaxWidth(), label = { Text("Valeur du code") })
+                            Button(onClick = {
+                                val value = codeValue.trim()
+                                if (value.isEmpty()) { status = "Tape ou colle la valeur du code."; return@Button }
+                                saveCodes(listOf(SavedCode("code-${System.currentTimeMillis()}",
+                                    codeLabel.trim().ifBlank { guessCodeType(value) }, value,
+                                    guessCodeType(value), System.currentTimeMillis())) + codes)
+                                codeLabel = ""; codeValue = ""; status = "Code gardé dans ton carnet."
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Garder ce code") }
+                        }
+                    }
+                }
+                items(codes, key = { it.id }) { code ->
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(code.label, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                                Text(code.type, style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text(code.value, style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (code.type == "Lien") Button(onClick = { openExternal(context, code.value) }) { Text("Ouvrir") }
+                                OutlinedButton(onClick = {
+                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                    clipboard?.setPrimaryClip(ClipData.newPlainText(code.label, code.value))
+                                    status = "Code copié."
+                                }) { Text("Copier") }
+                                TextButton(onClick = { shareText(context, code.label, code.value) }) { Text("Partager") }
+                                TextButton(onClick = { saveCodes(codes.filterNot { it.id == code.id }) }) { Text("Retirer") }
+                            }
+                        }
+                    }
+                }
+                item { Text(status, style = MaterialTheme.typography.bodySmall) }
             }
+            if (confirmClearPages) ConfirmDialog(
+                "Vider les pages en cours ?",
+                "Les pages du document en cours seront retirées de LeafScanner. Les images d'origine et les PDF déjà créés restent.",
+                "Vider", { savePages(emptyList()); confirmClearPages = false }, { confirmClearPages = false })
         }
     }
 }
