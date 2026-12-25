@@ -2,23 +2,24 @@ package com.leafvibe.leafscanner
 
 data class ScanPage(
     val uri: String, val rotation: Int = 0, val filter: String = "Couleur",
-    val note: String = ""
+    val note: String = "", val cropPercent: Int = 0
 )
 
 data class ScanDocument(
     val id: String, val name: String, val uri: String, val category: String = "Documents",
     val pages: Int = 0, val createdAt: Long = 0L, val favorite: Boolean = false,
-    val note: String = ""
+    val note: String = "", val trashed: Boolean = false
 )
 
 data class SavedCode(
     val id: String, val label: String, val value: String, val type: String = "Texte",
-    val createdAt: Long = 0L, val favorite: Boolean = false
+    val createdAt: Long = 0L, val favorite: Boolean = false, val note: String = "",
+    val category: String = "QR et codes-barres", val collection: String = "Codes"
 )
 
 val ScannerCategories = listOf("Tous", "Favoris", "Documents", "Factures", "Identité", "Santé",
     "Travail", "École", "Maison", "Banque", "Assurance", "Véhicule", "Voyages", "Impôts", "Contrats", "À trier")
-val PageFilters = listOf("Couleur", "Noir et blanc", "Contraste", "Clair", "Gris doux", "Fort contraste", "Jauni")
+val PageFilters = listOf("Couleur", "Noir et blanc", "Contraste", "Clair", "Gris doux", "Fort contraste", "Jauni", "Restauration douce", "Tableau blanc", "Partition nette")
 val PageSizes = mapOf("A4" to (595 to 842), "A3" to (842 to 1191), "Letter" to (612 to 792), "Legal" to (612 to 1008), "A5" to (420 to 595))
 
 fun movePage(pages: List<ScanPage>, index: Int, delta: Int): List<ScanPage> {
@@ -49,6 +50,15 @@ fun pageFilterMatrix(filter: String): FloatArray = when (filter) {
     "Fort contraste" -> floatArrayOf(
         1.6f, 0f, 0f, 0f, -76f, 0f, 1.6f, 0f, 0f, -76f,
         0f, 0f, 1.6f, 0f, -76f, 0f, 0f, 0f, 1f, 0f)
+    "Restauration douce" -> floatArrayOf(
+        1.08f, 0f, 0f, 0f, 8f, 0f, 1.04f, 0f, 0f, 8f,
+        0f, 0f, 0.92f, 0f, 14f, 0f, 0f, 0f, 1f, 0f)
+    "Tableau blanc" -> floatArrayOf(
+        1.45f, 0f, 0f, 0f, -58f, 0f, 1.45f, 0f, 0f, -58f,
+        0f, 0f, 1.45f, 0f, -58f, 0f, 0f, 0f, 1f, 0f)
+    "Partition nette" -> floatArrayOf(
+        0.36f, 0.55f, 0.09f, 0f, -18f, 0.36f, 0.55f, 0.09f, 0f, -18f,
+        0.36f, 0.55f, 0.09f, 0f, -18f, 0f, 0f, 0f, 1f, 0f)
     "Jauni" -> floatArrayOf(
         1.05f, 0.08f, 0f, 0f, 18f, 0.04f, 0.95f, 0.04f, 0f, 10f,
         0f, 0.08f, 0.72f, 0f, -14f, 0f, 0f, 0f, 1f, 0f)
@@ -60,9 +70,10 @@ fun pageFilterMatrix(filter: String): FloatArray = when (filter) {
 fun filterDocuments(documents: List<ScanDocument>, query: String, category: String): List<ScanDocument> =
     documents.filter { doc ->
         val inCategory = when (category) {
-            "Tous" -> true
-            "Favoris" -> doc.favorite
-            else -> doc.category == category
+            "Tous" -> !doc.trashed
+            "Favoris" -> !doc.trashed && doc.favorite
+            "Corbeille" -> doc.trashed
+            else -> !doc.trashed && doc.category == category
         }
         inCategory && matchesQuery(query, doc.name, doc.category, doc.note)
     }.sortedWith(compareByDescending<ScanDocument> { it.favorite }.thenByDescending { it.createdAt })

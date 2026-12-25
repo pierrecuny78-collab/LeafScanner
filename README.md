@@ -1,6 +1,16 @@
 # LeafScanner
 
-Scan de documents et codes : pages, PDF multipage, bibliothèque — tout visible dès l'entrée.
+Scanner universel : tout scanner, tout identifier, tout classer — 14 thèmes dès l'entrée, documents PDF, QR et codes-barres hors ligne, guides d'identification prudents.
+
+## Version 0.4.0 — scanner universel
+- 14 thèmes dès l'entrée avec compteurs : Documents, Texte et OCR, QR et codes-barres, Plantes, Champignons, Oiseaux et animaux, Pierres et minéraux, Pièces et collection, Aliments et produits, Partitions et livres, Cartes/reçus/tickets, Tableau blanc et cours, Photos anciennes, Objets et recherche visuelle. Favoris, récents, aléatoire, historique, collections, catégories personnelles créables/renommables/supprimables sans perdre de scan, corbeille restaurable, statistiques.
+- Capture photo, import multiple, partage entrant image et texte ; fiche complète (image entière jamais coupée, titre, sous-catégorie, étiquettes, note, lieu facultatif, état d'identification, collection).
+- Guides d'identification hors ligne par thème : questions guidées, fiches de référence, pistes prudentes, avertissements champignons/plantes/aliments. Aucune identification IA inventée, aucune photo envoyée à un service.
+- QR et codes-barres réels hors ligne (ZXing, Apache-2.0) : décodage depuis une image, génération de QR (dont Wi-Fi), clé EAN/ISBN vérifiée, carnet conservé avec notes et scores saisis.
+- Documents : tout le 0.3.0 conservé, plus recadrage des bords, signature dessinée, tampon date sur copie, PDF partiel par plage de pages (division), fusion en ajoutant des pages, doublons de pages, corbeille de documents, filtres Restauration douce / Tableau blanc / Partition nette.
+- Texte : transcription manuelle assistée (pas d'OCR automatique sans modèle fiable), extraction liens/e-mails/téléphones/dates/montants depuis le texte transcrit.
+- Lieux d'enregistrement : chaque type de scan correspond à sa catégorie et s'enregistre directement dans la collection voulue (réglage par catégorie, destination par défaut, dossier externe du téléphone choisi via le sélecteur Android avec autorisation persistante et copie automatique, déplacement en lot, historique « Enregistré : » sur chaque fiche). Chaque code reconnu part dans sa catégorie (produit → Aliments, contact/événement → Cartes/reçus, Wi-Fi/lien → QR), corrigeable sans perte, paiement jamais exécuté.
+- Export/import JSON v4 aller-retour sans doublons, anciens formats 0.3.0 relus, sélecteur sans filtre de type.
 
 ## Version 0.3.0
 - PDF : portrait/paysage, page de garde (titre, catégorie, notes), numéros de page, qualité légère/normale/haute, tailles A3/Legal ajoutées.

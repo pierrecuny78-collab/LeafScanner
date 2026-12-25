@@ -21,7 +21,14 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -50,30 +57,52 @@ class MainActivity : ComponentActivity() {
         CrashGuard.install(this)
         val shared = if (intent?.action == Intent.ACTION_SEND)
             intent.getStringExtra(Intent.EXTRA_TEXT) ?: "" else ""
-        setContent { ScannerScreen(shared) }
+        val sharedImage = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.toString() ?: ""
+            Intent.ACTION_SEND_MULTIPLE ->
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.firstOrNull()?.toString() ?: ""
+            else -> ""
+        }
+        setContent { ScannerScreen(shared, sharedImage) }
     }
 }
 
 private fun pageToJson(p: ScanPage) = JSONObject().apply {
-    put("uri", p.uri); put("rotation", p.rotation); put("filter", p.filter); put("note", p.note)
+    put("uri", p.uri); put("rotation", p.rotation); put("filter", p.filter); put("note", p.note); put("cropPercent", p.cropPercent)
 }
 private fun pageFromJson(o: JSONObject) = ScanPage(
-    o.optString("uri"), o.optInt("rotation"), o.optString("filter", "Couleur"), o.optString("note"))
+    o.optString("uri"), o.optInt("rotation"), o.optString("filter", "Couleur"), o.optString("note"), o.optInt("cropPercent"))
 private fun docToJson(d: ScanDocument) = JSONObject().apply {
     put("id", d.id); put("name", d.name); put("uri", d.uri); put("category", d.category)
-    put("pages", d.pages); put("createdAt", d.createdAt); put("favorite", d.favorite); put("note", d.note)
+    put("pages", d.pages); put("createdAt", d.createdAt); put("favorite", d.favorite); put("note", d.note); put("trashed", d.trashed)
 }
 private fun docFromJson(o: JSONObject) = ScanDocument(
     o.optString("id", "doc-${System.nanoTime()}"), o.optString("name"), o.optString("uri"),
     o.optString("category", "Documents"), o.optInt("pages"), o.optLong("createdAt"),
-    o.optBoolean("favorite"), o.optString("note"))
+    o.optBoolean("favorite"), o.optString("note"), o.optBoolean("trashed"))
 private fun codeToJson(c: SavedCode) = JSONObject().apply {
     put("id", c.id); put("label", c.label); put("value", c.value); put("type", c.type)
-    put("createdAt", c.createdAt); put("favorite", c.favorite)
+    put("createdAt", c.createdAt); put("favorite", c.favorite); put("note", c.note); put("category", c.category); put("collection", c.collection)
 }
 private fun codeFromJson(o: JSONObject) = SavedCode(
     o.optString("id", "code-${System.nanoTime()}"), o.optString("label"), o.optString("value"),
-    o.optString("type", "Texte"), o.optLong("createdAt"), o.optBoolean("favorite"))
+    o.optString("type", "Texte"), o.optLong("createdAt"), o.optBoolean("favorite"), o.optString("note"),
+    o.optString("category", "QR et codes-barres"), o.optString("collection", "Codes"))
+
+/** Décodage échantillonné : les grandes photos ne font plus planter l'export. */
+private fun itemToJson(i: ScanItem) = JSONObject().apply {
+    put("id", i.id); put("uri", i.uri); put("title", i.title); put("theme", i.theme)
+    put("subcategory", i.subcategory); put("tags", i.tags); put("note", i.note); put("text", i.text)
+    put("favorite", i.favorite); put("createdAt", i.createdAt); put("place", i.place)
+    put("state", i.state); put("collection", i.collection); put("trashed", i.trashed)
+    put("guideSummary", i.guideSummary); put("savedTo", i.savedTo)
+}
+private fun itemFromJson(o: JSONObject) = ScanItem(
+    o.optString("id", "scan-${System.nanoTime()}"), o.optString("uri"), o.optString("title"),
+    o.optString("theme", "Objets et recherche visuelle"), o.optString("subcategory"),
+    o.optString("tags"), o.optString("note"), o.optString("text"), o.optBoolean("favorite"),
+    o.optLong("createdAt"), o.optString("place"), o.optString("state", "À identifier"),
+    o.optString("collection"), o.optBoolean("trashed"), o.optString("guideSummary"), o.optString("savedTo"))
 
 /** Décodage échantillonné : les grandes photos ne font plus planter l'export. */
 private fun decodeSampled(context: Context, uri: String, maxSize: Int): Bitmap? = try {
@@ -103,13 +132,13 @@ private fun PageThumb(uri: String, modifier: Modifier) {
         }
     }
     val bmp = bitmap
-    if (bmp != null) Image(bmp.asImageBitmap(), "Page scannée", modifier, contentScale = ContentScale.Crop)
+    if (bmp != null) Image(bmp.asImageBitmap(), "Page scannée", modifier, contentScale = ContentScale.Fit)
     else Box(modifier.background(Color(0xFF3A3A3A))) { Text("📄", Modifier.padding(10.dp), color = Color.White) }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ScannerScreen(sharedText: String) {
+private fun ScannerScreen(sharedText: String, sharedImage: String = "") {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("leafscanner_v2", Context.MODE_PRIVATE) }
 
@@ -127,7 +156,7 @@ private fun ScannerScreen(sharedText: String) {
     var margin by remember { mutableIntStateOf(24) }
     var query by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Tous") }
-    var status by remember { mutableStateOf("Scanne des pages, range-les, puis crée ton PDF. Tout reste sur ton téléphone, aucun envoi.") }
+    var status by remember { mutableStateOf("Choisis un thème, photographie ou importe, puis classe. Guides prudents, QR décodés hors ligne, aucun envoi.") }
     var busy by remember { mutableStateOf(false) }
     var pendingUri by remember { mutableStateOf<Uri?>(null) }
     var codeLabel by remember { mutableStateOf("") }
@@ -146,6 +175,42 @@ private fun ScannerScreen(sharedText: String) {
     var docLimit by remember { mutableIntStateOf(60) }
     var editingDocId by remember { mutableStateOf<String?>(null) }
     var docNoteDraft by remember { mutableStateOf("") }
+    var items by remember { mutableStateOf(loadList("items", ::itemFromJson)) }
+    var customCats by remember { mutableStateOf<List<String>>(try {
+        val arr = JSONArray(prefs.getString("customCats", "[]"))
+        (0 until arr.length()).map { arr.getString(it) }
+    } catch (_: Exception) { emptyList() }) }
+    var themeSel by remember { mutableStateOf("Tous") }
+    var captureTheme by remember { mutableStateOf("Documents") }
+    var itemQuery by remember { mutableStateOf("") }
+    var itemLimit by remember { mutableIntStateOf(30) }
+    var editingItemId by remember { mutableStateOf<String?>(null) }
+    var showGuide by remember { mutableStateOf(false) }
+    var showStats by remember { mutableStateOf(false) }
+    var showCats by remember { mutableStateOf(false) }
+    var guideAnswers by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var newCatName by remember { mutableStateOf("") }
+    var renameCatFrom by remember { mutableStateOf("") }
+    var renameCatTo by remember { mutableStateOf("") }
+    var pendingItemUri by remember { mutableStateOf<Uri?>(null) }
+    var rangeStart by remember { mutableStateOf("") }
+    var rangeEnd by remember { mutableStateOf("") }
+    var wifiSsid by remember { mutableStateOf("") }
+    var wifiPass by remember { mutableStateOf("") }
+    var editingCodeId by remember { mutableStateOf<String?>(null) }
+    var codeNoteDraft by remember { mutableStateOf("") }
+    var qrText by remember { mutableStateOf<String?>(null) }
+    var showSignature by remember { mutableStateOf(false) }
+    var strokes by remember { mutableStateOf<List<List<Offset>>>(emptyList()) }
+    var sharedHandled by remember { mutableStateOf(false) }
+    var destinations by remember { mutableStateOf<Map<String, String>>(try {
+        val obj = JSONObject(prefs.getString("destinations", "{}"))
+        obj.keys().asSequence().associateWith { obj.optString(it) }
+    } catch (_: Exception) { emptyMap() }) }
+    var defaultCollection by remember { mutableStateOf(prefs.getString("defaultCollection", "") ?: "") }
+    var externalFolder by remember { mutableStateOf(prefs.getString("externalFolder", "") ?: "") }
+    var showDestinations by remember { mutableStateOf(false) }
+    var destinationDraft by remember { mutableStateOf("") }
 
     fun persist() {
         prefs.edit()
@@ -154,10 +219,108 @@ private fun ScannerScreen(sharedText: String) {
             .putString("codes", JSONArray().also { a -> codes.forEach { a.put(codeToJson(it)) } }.toString())
             .apply()
     }
+    fun saveItems(list: List<ScanItem>) {
+        items = list
+        prefs.edit().putString("items",
+            JSONArray().also { a -> list.forEach { a.put(itemToJson(it)) } }.toString()).apply()
+    }
+    fun saveDestinations(map: Map<String, String>) {
+        destinations = map
+        prefs.edit().putString("destinations", JSONObject(map).toString()).apply()
+    }
+    fun saveCustomCats(list: List<String>) {
+        customCats = list
+        prefs.edit().putString("customCats", JSONArray(list).toString()).apply()
+    }
+    fun guideSummary(): String {
+        val theme = themeByName(captureTheme) ?: return guideAnswers.joinToString(", ")
+        val pistes = guidePistes(theme, guideAnswers)
+        return (guideAnswers.joinToString(", ") +
+            if (pistes.isNotEmpty()) " → pistes : " + pistes.joinToString(", ") { it.first.name } else "").trim()
+    }
+    fun addScanItems(uris: List<String>, theme: String) {
+        if (uris.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val destination = resolveDestination(theme, destinations, defaultCollection)
+        val added = uris.mapIndexed { idx, uri ->
+            ScanItem(id = "scan-${now + idx}", uri = uri, theme = theme,
+                createdAt = now + idx, collection = destination,
+                guideSummary = if (theme == captureTheme) guideSummary() else "",
+                savedTo = "$theme / $destination")
+        }
+        saveItems(added + items)
+        themeSel = theme
+        status = "${added.size} scan(s) enregistré(s) directement dans « $theme / $destination »."
+        if (externalFolder.isNotBlank()) {
+            val folder = externalFolder
+            Thread {
+                val copied = added.mapNotNull { item ->
+                    if (item.uri.isBlank()) null
+                    else copyToChosenFolder(context, item.uri, folder,
+                        "LeafScanner_${theme}_${item.createdAt}")?.let { item.id to it }
+                }.toMap()
+                if (copied.isNotEmpty()) android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    saveItems(items.map { if (it.id in copied) it.copy(savedTo = it.savedTo + " + dossier choisi : " + copied[it.id]) else it })
+                    status = "${copied.size} copie(s) enregistrée(s) aussi dans ton dossier choisi."
+                }
+            }.start()
+        }
+    }
     fun savePages(list: List<ScanPage>) { pages = list; persist() }
     fun saveDocuments(list: List<ScanDocument>) { documents = list; persist() }
     fun saveCodes(list: List<SavedCode>) { codes = list; persist() }
+    fun decodeAndKeep(uri: String) {
+        status = "Décodage du code dans l'image, hors ligne…"
+        Thread {
+            val found = decodeCodeFromUri(context, uri)
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (found.isNullOrBlank()) {
+                    status = "Aucun QR ni code-barres lisible dans cette image. Essaie une photo plus nette, de face, sans reflet."
+                } else {
+                    val info = classifyCode(found)
+                    val cat = codeCategoryForType(info.type, found)
+                    saveCodes(listOf(SavedCode("code-${System.currentTimeMillis()}",
+                        "${info.type} décodé", found, info.type, System.currentTimeMillis(),
+                        category = cat, collection = resolveDestination(cat, destinations, defaultCollection)
+                            .takeIf { destinations.containsKey(cat) } ?: codeCollectionForType(info.type, found))) + codes)
+                    status = "Code décodé (${info.type} : ${info.detail}), enregistré directement dans « $cat ». Aucun paiement n'est jamais exécuté."
+                }
+            }
+        }.start()
+    }
 
+    LaunchedEffect(sharedImage) {
+        if (sharedImage.isNotBlank() && !sharedHandled) {
+            sharedHandled = true
+            addScanItems(listOf(sharedImage), captureTheme)
+        }
+    }
+    val itemPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        uris.forEach { uri ->
+            try { context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) } catch (_: Exception) { }
+        }
+        addScanItems(uris.map { it.toString() }, captureTheme)
+    }
+    val itemCamera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
+        val uri = pendingItemUri
+        if (success && uri != null) addScanItems(listOf(uri.toString()), captureTheme)
+        else if (uri != null) try { context.contentResolver.delete(uri, null, null) } catch (_: Exception) { }
+        pendingItemUri = null
+    }
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+            } catch (_: Exception) { }
+            externalFolder = uri.toString()
+            prefs.edit().putString("externalFolder", externalFolder).apply()
+            status = "Dossier d'enregistrement choisi : chaque nouveau scan y sera aussi copié."
+        }
+    }
+    val decodePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) decodeAndKeep(uri.toString())
+    }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         if (uris.isNotEmpty()) {
             val added = uris.map { uri ->
@@ -180,12 +343,14 @@ private fun ScannerScreen(sharedText: String) {
     }
     val exportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) try {
-            val root = JSONObject().put("app", "LeafScanner").put("version", 3)
+            val root = JSONObject().put("app", "LeafScanner").put("version", 4)
                 .put("documents", JSONArray().also { a -> documents.forEach { a.put(docToJson(it)) } })
                 .put("codes", JSONArray().also { a -> codes.forEach { a.put(codeToJson(it)) } })
                 .put("pages", JSONArray().also { a -> pages.forEach { a.put(pageToJson(it)) } })
+                .put("items", JSONArray().also { a -> items.forEach { a.put(itemToJson(it)) } })
+                .put("customCats", JSONArray(customCats)).put("destinations", JSONObject(destinations))
             context.contentResolver.openOutputStream(uri)?.use { it.write(root.toString(2).toByteArray()) }
-            status = "Export JSON terminé : ${documents.size} documents, ${codes.size} codes."
+            status = "Export JSON terminé : ${items.size} scans, ${documents.size} documents, ${codes.size} codes."
         } catch (e: Exception) { status = "Export impossible : ${e.message}" }
     }
     val importPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -197,9 +362,18 @@ private fun ScannerScreen(sharedText: String) {
             saveDocuments(mergeDocuments(documents, importedDocs))
             val codeArr = root.optJSONArray("codes") ?: JSONArray()
             val importedCodes = (0 until codeArr.length()).map { codeFromJson(codeArr.getJSONObject(it)) }
-            val known = codes.map { it.id }.toSet()
-            saveCodes(codes + importedCodes.filter { it.id !in known })
-            status = "Import terminé, sans écraser tes données."
+            saveCodes(mergeCodes(codes, importedCodes))
+            val itemArr = root.optJSONArray("items") ?: JSONArray()
+            val importedItems = (0 until itemArr.length()).map { itemFromJson(itemArr.getJSONObject(it)) }
+            val beforeItems = items.size
+            saveItems(mergeItems(items, importedItems))
+            val catArr = root.optJSONArray("customCats") ?: JSONArray()
+            val importedCats = (0 until catArr.length()).map { catArr.getString(it) }
+            saveCustomCats((customCats + importedCats).distinct())
+            val destObj = root.optJSONObject("destinations")
+            if (destObj != null) saveDestinations(destinations +
+                destObj.keys().asSequence().associateWith { destObj.optString(it) })
+            status = "Import terminé sans doublon ni écrasement : ${items.size - beforeItems} nouveau(x) scan(s) sur ${importedItems.size}."
         } catch (_: Exception) { status = "Fichier JSON invalide." }
     }
     val textExportPicker = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
@@ -216,7 +390,9 @@ private fun ScannerScreen(sharedText: String) {
     fun exportPdf() {
         if (pages.isEmpty() || busy) return
         busy = true; status = "Création du PDF en arrière-plan…"
-        val snapshot = pages; val name = docName.trim(); val cat = docCategory
+        val from = (rangeStart.toIntOrNull() ?: 1).coerceIn(1, maxOf(1, pages.size))
+        val to = (rangeEnd.toIntOrNull() ?: pages.size).coerceIn(from, maxOf(from, pages.size))
+        val snapshot = pages.subList(from - 1, to); val name = docName.trim(); val cat = docCategory
         val (baseW, baseH) = PageSizes[pageSize] ?: (595 to 842)
         val pageW = if (landscape) baseH else baseW; val pageH = if (landscape) baseW else baseH
         val m = margin; val q = quality; val cover = coverPage; val numbers = pageNumbers
@@ -245,9 +421,15 @@ private fun ScannerScreen(sharedText: String) {
                 }
                 snapshot.forEachIndexed { index, page ->
                     val bitmap = decodeSampled(context, page.uri, q) ?: return@forEachIndexed
+                    val cropped = if (page.cropPercent > 0) {
+                        val mx = bitmap.width * page.cropPercent / 100
+                        val my = bitmap.height * page.cropPercent / 100
+                        Bitmap.createBitmap(bitmap, mx, my,
+                            (bitmap.width - 2 * mx).coerceAtLeast(1), (bitmap.height - 2 * my).coerceAtLeast(1))
+                    } else bitmap
                     val matrix = Matrix().apply { if (page.rotation != 0) postRotate(page.rotation.toFloat()) }
                     val rotated = if (page.rotation != 0)
-                        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true) else bitmap
+                        Bitmap.createBitmap(cropped, 0, 0, cropped.width, cropped.height, matrix, true) else cropped
                     val filtered = Bitmap.createBitmap(rotated.width, rotated.height, Bitmap.Config.ARGB_8888)
                     val paint = Paint().apply {
                         colorFilter = ColorMatrixColorFilter(ColorMatrix(pageFilterMatrix(page.filter)))
@@ -267,7 +449,7 @@ private fun ScannerScreen(sharedText: String) {
                     }
                     pdf.finishPage(pdfPage); written++
                     if (scaled !== filtered) scaled.recycle()
-                    filtered.recycle(); if (rotated !== bitmap) rotated.recycle(); bitmap.recycle()
+                    filtered.recycle(); if (rotated !== cropped) rotated.recycle(); if (cropped !== bitmap) cropped.recycle(); bitmap.recycle()
                 }
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.FRANCE).format(Date())
                 val fileName = documentFileName(name, stamp)
@@ -295,6 +477,11 @@ private fun ScannerScreen(sharedText: String) {
         }.start()
     }
 
+    val visibleItemsAll = remember(items, itemQuery, themeSel) {
+        filterItems(items, itemQuery, themeSel, System.currentTimeMillis())
+    }
+    LaunchedEffect(themeSel, itemQuery, calm) { itemLimit = if (calm) 15 else 30 }
+    val visibleItems = visibleItemsAll.take(itemLimit)
     val visibleDocsAll = remember(documents, query, category) { filterDocuments(documents, query, category) }
     LaunchedEffect(query, category, calm) { docLimit = if (calm) 24 else 60 }
     val visibleDocs = visibleDocsAll.take(docLimit)
@@ -309,9 +496,10 @@ private fun ScannerScreen(sharedText: String) {
                 contentPadding = PaddingValues(vertical = 12.dp)
             ) {
                 item {
-                    Text("📄 Numériser et convertir", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                    Text("${pages.size} page(s) en cours • ${documents.size} documents (${totalPages(documents)} pages PDF) • ${codes.size} codes. " +
-                        "Le document en cours est conservé même si tu fermes l'application.")
+                    Text("🔎 LeafScanner universel", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                    Text("Tout scanner, tout identifier, tout classer : ${items.count { !it.trashed }} scans • " +
+                        "${pages.size} page(s) en cours • ${documents.count { !it.trashed }} documents PDF • ${codes.size} codes. " +
+                        "Tout reste sur ton téléphone, aucun envoi.")
                 }
                 item { CrashJournalSection(context) }
                 item {
@@ -328,10 +516,224 @@ private fun ScannerScreen(sharedText: String) {
                         },
                         "＋ Ajouter des pages" to { picker.launch(arrayOf("image/*")) },
                         "Exporter JSON" to { exportPicker.launch("LeafScanner.json") },
-                        "Importer JSON" to { importPicker.launch(arrayOf("application/json", "text/*")) },
+                        "Importer JSON" to { importPicker.launch(arrayOf("*/*")) },
                         "Réglages" to { showSettings = !showSettings }
                     ))
                 }
+
+                item { SectionTitle("Bibliothèque universelle — tous les thèmes dès l'entrée") }
+                item { SearchField(itemQuery, { itemQuery = it }, "Rechercher dans tous mes scans (titre, étiquette, lieu, note…)") }
+                item {
+                    ThemeChips(themeSel, themeCounts(items), customCats,
+                        items.count { !it.trashed }, items.count { !it.trashed && it.favorite },
+                        items.count { it.trashed }) { themeSel = it }
+                }
+                item {
+                    Text("Thème du prochain scan :", style = MaterialTheme.typography.bodySmall)
+                    ChipRow(UniversalThemes.map { it.name } + customCats, captureTheme) {
+                        captureTheme = it; guideAnswers = emptySet()
+                    }
+                    themeByName(captureTheme)?.let {
+                        Text("${it.symbol} ${it.hint}", style = MaterialTheme.typography.bodySmall)
+                        if (it.warning.isNotBlank())
+                            Text("⚠️ ${it.warning}", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Bold)
+                    }
+                }
+                item {
+                    ActionRow(listOf(
+                        "📷 Photographier ($captureTheme)" to {
+                            val values = ContentValues().apply {
+                                put(MediaStore.Images.Media.DISPLAY_NAME, "LeafScanner_${System.currentTimeMillis()}.jpg")
+                                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/LeafScanner")
+                            }
+                            val uri = try { context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) } catch (_: Exception) { null }
+                            if (uri != null) { pendingItemUri = uri; itemCamera.launch(uri) }
+                            else status = "Impossible de préparer la photo."
+                        },
+                        "＋ Importer des images" to { itemPicker.launch(arrayOf("image/*")) },
+                        "▦ Décoder QR / code-barres d'une image" to { decodePicker.launch(arrayOf("image/*")) },
+                        "🎲 Scan aléatoire" to {
+                            val picked = randomItem(items, System.nanoTime())
+                            if (picked == null) status = "Aucun scan pour le moment : photographie ou importe ta première image."
+                            else {
+                                themeSel = picked.theme; itemQuery = picked.title
+                                editingItemId = picked.id
+                                status = "Scan aléatoire : ${picked.title.ifBlank { picked.theme }}."
+                            }
+                        },
+                        "🧭 Guide d'identification" to { showGuide = !showGuide },
+                        "📊 Statistiques" to { showStats = !showStats },
+                        "🏷️ Mes catégories" to { showCats = !showCats },
+                        "📁 Lieux d'enregistrement" to { showDestinations = !showDestinations },
+                        "✍️ Ajouter un texte / une note scannée" to {
+                            val now = System.currentTimeMillis()
+                            val item = ScanItem(id = "scan-$now", theme = captureTheme, createdAt = now,
+                                title = "Texte du " + SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date(now)))
+                            saveItems(listOf(item) + items); themeSel = captureTheme; editingItemId = item.id
+                            status = "Fiche texte créée dans « $captureTheme » : transcris ou décris, puis Enregistrer."
+                        }
+                    ))
+                }
+                if (showGuide) item {
+                    val theme = themeByName(captureTheme)
+                    if (theme != null) GuideCard(theme, guideAnswers) { option ->
+                        guideAnswers = if (option in guideAnswers) guideAnswers - option else guideAnswers + option
+                    } else Text("Le guide couvre les 14 thèmes intégrés ; ta catégorie personnelle garde tes fiches et notes.")
+                }
+                if (showStats) item {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            SectionTitle("Statistiques (compteurs réels)")
+                            Text("${items.count { !it.trashed }} scans • ${items.count { it.favorite && !it.trashed }} favoris • " +
+                                "${items.count { it.trashed }} en corbeille • ${documents.count { !it.trashed }} documents PDF " +
+                                "(${totalPages(documents.filter { !it.trashed })} pages) • ${codes.size} codes • ${pages.size} pages en cours")
+                            val counts = themeCounts(items)
+                            UniversalThemes.forEach { t ->
+                                Text("${t.symbol} ${t.name} : ${counts[t.name] ?: 0}", style = MaterialTheme.typography.bodySmall)
+                            }
+                            customCats.forEach { c ->
+                                Text("🏷️ $c : ${counts[c] ?: 0}", style = MaterialTheme.typography.bodySmall)
+                            }
+                            val collections = items.filter { !it.trashed && it.collection.isNotBlank() }
+                                .groupingBy { it.collection }.eachCount()
+                            if (collections.isNotEmpty())
+                                Text("Collections : " + collections.entries.joinToString(", ") { "${it.key} (${it.value})" },
+                                    style = MaterialTheme.typography.bodySmall)
+                            val dupes = duplicateUris(items.map { it.uri } + pages.map { it.uri })
+                            Text(if (dupes.isEmpty()) "Aucune image en double détectée."
+                                 else "${dupes.size} image(s) en double détectée(s) : corbeille les fiches en trop, les originaux restent.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                if (showCats) item {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionTitle("Mes catégories personnelles")
+                            OutlinedTextField(newCatName, { newCatName = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Nouvelle catégorie (ex. Jardin, Voiture, Collection pièces)") }, singleLine = true)
+                            Button(onClick = {
+                                if (validCustomCategory(newCatName, customCats)) {
+                                    saveCustomCats(customCats + newCatName.trim())
+                                    captureTheme = newCatName.trim(); newCatName = ""
+                                    status = "Catégorie créée et choisie pour le prochain scan."
+                                } else status = "Nom refusé : vide, trop long, ou déjà un thème existant."
+                            }) { Text("Créer la catégorie") }
+                            if (customCats.isNotEmpty()) {
+                                Text("Renommer ou supprimer :", style = MaterialTheme.typography.bodySmall)
+                                ChipRow(customCats, renameCatFrom) { renameCatFrom = it }
+                                OutlinedTextField(renameCatTo, { renameCatTo = it }, Modifier.fillMaxWidth(),
+                                    label = { Text("Nouveau nom") }, singleLine = true)
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Button(onClick = {
+                                        if (renameCatFrom.isNotBlank() && validCustomCategory(renameCatTo, customCats - renameCatFrom)) {
+                                            saveItems(renameCategory(items, renameCatFrom, renameCatTo.trim()))
+                                            saveCustomCats(customCats.map { if (it == renameCatFrom) renameCatTo.trim() else it })
+                                            if (captureTheme == renameCatFrom) captureTheme = renameCatTo.trim()
+                                            if (themeSel == renameCatFrom) themeSel = renameCatTo.trim()
+                                            renameCatFrom = ""; renameCatTo = ""; status = "Catégorie renommée, scans conservés."
+                                        } else status = "Choisis une catégorie et un nouveau nom valide."
+                                    }) { Text("Renommer") }
+                                    OutlinedButton(onClick = {
+                                        if (renameCatFrom.isNotBlank()) {
+                                            saveItems(deleteCategory(items, renameCatFrom))
+                                            saveCustomCats(customCats - renameCatFrom)
+                                            if (captureTheme == renameCatFrom) captureTheme = "Objets et recherche visuelle"
+                                            if (themeSel == renameCatFrom) themeSel = "Tous"
+                                            status = "Catégorie supprimée : ses scans sont rangés dans « Objets et recherche visuelle », rien n'est perdu."
+                                            renameCatFrom = ""
+                                        }
+                                    }) { Text("Supprimer (sans perdre les scans)") }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (showDestinations) item {
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SectionTitle("📁 Lieux d'enregistrement — chaque scan va directement à sa place")
+                            Text("Catégorie choisie pour le prochain scan : « $captureTheme » → collection « " +
+                                resolveDestination(captureTheme, destinations, defaultCollection) + " ».",
+                                style = MaterialTheme.typography.bodySmall)
+                            OutlinedTextField(destinationDraft, { destinationDraft = it }, Modifier.fillMaxWidth(),
+                                label = { Text("Collection pour « $captureTheme » (ex. Herbier, Reçus 2026)") }, singleLine = true)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(onClick = {
+                                    if (destinationDraft.isNotBlank()) {
+                                        saveDestinations(destinations + (captureTheme to destinationDraft.trim()))
+                                        status = "« $captureTheme » s'enregistrera directement dans « ${destinationDraft.trim()} »."
+                                        destinationDraft = ""
+                                    }
+                                }) { Text("Régler pour ce thème") }
+                                OutlinedButton(onClick = {
+                                    saveDestinations(destinations - captureTheme)
+                                    status = "Destination de « $captureTheme » revenue à « ${defaultCollectionForTheme(captureTheme)} »."
+                                }) { Text("Destination par défaut du thème") }
+                            }
+                            OutlinedTextField(defaultCollection, {
+                                defaultCollection = it
+                                prefs.edit().putString("defaultCollection", it).apply()
+                            }, Modifier.fillMaxWidth(),
+                                label = { Text("Destination par défaut (toutes catégories sans réglage)") }, singleLine = true)
+                            Text(if (externalFolder.isBlank())
+                                    "Aucun dossier externe choisi : les scans restent dans LeafScanner, originaux dans tes images."
+                                 else "Dossier externe choisi : chaque nouveau scan y est aussi copié (autorisation gardée).",
+                                style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Button(onClick = { folderPicker.launch(null) }) { Text("Choisir un dossier du téléphone") }
+                                if (externalFolder.isNotBlank()) OutlinedButton(onClick = {
+                                    externalFolder = ""; prefs.edit().putString("externalFolder", "").apply()
+                                    status = "Copie vers le dossier externe arrêtée. Les copies déjà faites restent."
+                                }) { Text("Ne plus copier dehors") }
+                            }
+                            Text("Réglages actuels : " + if (destinations.isEmpty()) "aucun, collections par thème utilisées."
+                                else destinations.entries.joinToString(", ") { "${it.key} → ${it.value}" },
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                item { SectionTitle("Mes scans (${visibleItems.size} / ${visibleItemsAll.size}) — $themeSel") }
+                if (visibleItemsAll.isNotEmpty()) item {
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedButton(onClick = {
+                            val ids = visibleItemsAll.map { it.id }.toSet()
+                            val destination = resolveDestination(captureTheme, destinations, defaultCollection)
+                            saveItems(items.map { if (it.id in ids) it.copy(theme = captureTheme, collection = destination,
+                                savedTo = "$captureTheme / $destination (déplacé en lot)") else it })
+                            themeSel = captureTheme
+                            status = "${ids.size} scan(s) déplacé(s) en lot vers « $captureTheme / $destination »."
+                        }) { Text("Déplacer les scans affichés vers « $captureTheme »") }
+                    }
+                }
+                if (visibleItems.isEmpty()) item {
+                    Text("Rien ici pour le moment. Choisis un thème ci-dessus, photographie ou importe une image : " +
+                        "plante, champignon, oiseau, pierre, pièce, aliment, partition, reçu, tableau, photo ancienne ou objet.")
+                }
+                items(visibleItems, key = { it.id }) { item ->
+                    ItemCard(item, editingItemId == item.id,
+                        UniversalThemes.map { it.name } + customCats,
+                        onToggleEdit = { editingItemId = if (editingItemId == item.id) null else item.id },
+                        onSave = { saved ->
+                            saveItems(items.map { if (it.id == saved.id) saved else it })
+                            editingItemId = null; status = "Fiche enregistrée dans « ${saved.theme} »."
+                        },
+                        onFavorite = { saveItems(items.map { if (it.id == item.id) it.copy(favorite = !it.favorite) else it }) },
+                        onTrashToggle = {
+                            saveItems(items.map { if (it.id == item.id) it.copy(trashed = !it.trashed) else it })
+                            status = if (item.trashed) "Fiche restaurée." else "Fiche en corbeille : restaurable, la photo d'origine n'est pas touchée."
+                        },
+                        onDeleteForever = {
+                            saveItems(items.filterNot { it.id == item.id })
+                            status = "Fiche supprimée. La photo d'origine reste dans ton téléphone."
+                        },
+                        onDecode = { decodeAndKeep(item.uri) },
+                        onStatus = { status = it })
+                }
+                item { MoreButton(visibleItems.size, visibleItemsAll.size, calm) { itemLimit += if (calm) 15 else 30 } }
+
                 if (showSettings) item {
                     ElevatedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -342,7 +744,7 @@ private fun ScannerScreen(sharedText: String) {
                             }
                             ChipRow(LeafPalette.map { it.first }, colorName) { colorName = it; prefs.edit().putString("color", it).apply() }
                             CalmChip(calm) { calm = it; prefs.edit().putBoolean("calm", it).apply() }
-                            Text("Version 0.3.0 — aucun envoi vers un serveur. La lecture automatique du texte (OCR) et le décodage caméra des QR ne sont pas intégrés proprement sans bibliothèque lourde : les notes de page et le carnet de codes couvrent le rangement, honnêtement.", style = MaterialTheme.typography.bodySmall)
+                            Text("Version 0.4.0 — aucun envoi vers un serveur, aucune photo envoyée à un service. QR et codes-barres : décodage et génération hors ligne (ZXing, Apache-2.0). Limites honnêtes : pas d'OCR automatique ni d'identification IA des plantes, champignons, animaux ou objets sans modèle embarqué fiable — transcription manuelle assistée et guides à questions à la place, pistes prudentes jamais présentées comme certitudes.", style = MaterialTheme.typography.bodySmall)
                         }
                     }
                 }
@@ -381,6 +783,54 @@ private fun ScannerScreen(sharedText: String) {
                                     OutlinedButton(onClick = { savePages(pages.map { rotatePage(it, 90) }) }) { Text("Pivoter toutes les pages") }
                                     OutlinedButton(onClick = { savePages(pages.reversed()) }) { Text("Inverser l'ordre") }
                                 }
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(rangeStart, { rangeStart = it.filter { c -> c.isDigit() } },
+                                    Modifier.weight(1f), label = { Text("PDF de la page… (vide = début)") }, singleLine = true)
+                                OutlinedTextField(rangeEnd, { rangeEnd = it.filter { c -> c.isDigit() } },
+                                    Modifier.weight(1f), label = { Text("…à la page (vide = fin)") }, singleLine = true)
+                            }
+                            Text("Division : choisis une plage de pages pour un PDF partiel. Fusion : ajoute les pages d'un autre document ici, elles rejoignent le PDF.",
+                                style = MaterialTheme.typography.bodySmall)
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                OutlinedButton(onClick = { strokes = emptyList(); showSignature = true }) { Text("✍️ Signer (page signature)") }
+                                OutlinedButton(onClick = {
+                                    val last = pages.lastOrNull()
+                                    if (last == null) status = "Ajoute d'abord une page à tamponner."
+                                    else {
+                                        status = "Tampon date en cours sur une copie de la dernière page…"
+                                        Thread {
+                                            val bmp = decodeSampled(context, last.uri, 1800)
+                                            var message = "Tampon impossible sur cette page."
+                                            if (bmp != null) {
+                                                val out = Bitmap.createBitmap(bmp.width, bmp.height + 90, Bitmap.Config.ARGB_8888)
+                                                val canvas = Canvas(out)
+                                                canvas.drawColor(android.graphics.Color.WHITE)
+                                                canvas.drawBitmap(bmp, 0f, 0f, null)
+                                                val paint = Paint().apply { textSize = 44f; color = android.graphics.Color.rgb(40, 90, 60); isFakeBoldText = true }
+                                                canvas.drawText("LeafScanner • " + SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.FRANCE).format(Date()) +
+                                                    if (docName.isNotBlank()) " • " + docName.take(30) else "", 24f, bmp.height + 62f, paint)
+                                                val uri = saveBitmapToPictures(context, out, "LeafScanner_tampon_${System.currentTimeMillis()}.jpg", png = false)
+                                                if (uri != null) {
+                                                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                                        savePages(pages + ScanPage(uri.toString()))
+                                                    }
+                                                    message = "Copie tamponnée ajoutée comme nouvelle page (original intact)."
+                                                }
+                                                out.recycle(); bmp.recycle()
+                                            }
+                                            android.os.Handler(android.os.Looper.getMainLooper()).post { status = message }
+                                        }.start()
+                                    }
+                                }, enabled = pages.isNotEmpty()) { Text("🗓️ Tampon date (copie)") }
+                                OutlinedButton(onClick = {
+                                    val seen = mutableSetOf<String>()
+                                    val kept = pages.filter { seen.add(it.uri) }
+                                    savePages(kept)
+                                    status = if (kept.size == pages.size) "Aucune page en double."
+                                             else "${pages.size - kept.size} page(s) en double retirée(s), originaux intacts."
+                                }, enabled = pages.isNotEmpty()) { Text("Retirer les pages en double") }
                             }
                             Button(onClick = { exportPdf() }, enabled = pages.isNotEmpty() && !busy, modifier = Modifier.fillMaxWidth()) {
                                 Text(if (busy) "Création du PDF…" else "Créer le PDF (${pages.size} pages)")
@@ -423,6 +873,13 @@ private fun ScannerScreen(sharedText: String) {
                             ChipRow(PageFilters, page.filter) { filter ->
                                 savePages(pages.mapIndexed { i, p -> if (i == index) p.copy(filter = filter) else p })
                             }
+                            Text("Recadrage des bords (marges) :", style = MaterialTheme.typography.bodySmall)
+                            ChipRow(listOf("Sans recadrage", "Recadrer 5 %", "Recadrer 10 %"),
+                                when (page.cropPercent) { 5 -> "Recadrer 5 %"; 10 -> "Recadrer 10 %"; else -> "Sans recadrage" }) { label ->
+                                val crop = when (label) { "Recadrer 5 %" -> 5; "Recadrer 10 %" -> 10; else -> 0 }
+                                savePages(pages.mapIndexed { i, p -> if (i == index) p.copy(cropPercent = crop) else p })
+                                status = "Recadrage appliqué dans le PDF seulement, original intact."
+                            }
                             var note by remember(page.uri, index) { mutableStateOf(page.note) }
                             OutlinedTextField(note, { note = it }, Modifier.fillMaxWidth(),
                                 label = { Text("Note / texte de la page") })
@@ -435,7 +892,7 @@ private fun ScannerScreen(sharedText: String) {
                 }
                 item { SectionTitle("Mes documents PDF (${visibleDocs.size} / ${visibleDocsAll.size})") }
                 item { SearchField(query, { query = it }, "Rechercher un document, une catégorie…") }
-                item { ChipRow(ScannerCategories, category) { category = it } }
+                item { ChipRow(ScannerCategories + "Corbeille", category) { category = it } }
                 if (visibleDocs.isEmpty()) item { Text("Aucun document rangé ici. Crée ton premier PDF ci-dessus, il apparaîtra dans cette bibliothèque.") }
                 items(visibleDocs, key = { it.id }) { doc ->
                     ElevatedCard(Modifier.fillMaxWidth()) {
@@ -472,9 +929,14 @@ private fun ScannerScreen(sharedText: String) {
                                     editingDocId = if (editingDocId == doc.id) null else doc.id; docNoteDraft = doc.note
                                 }) { Text("Note / ranger") }
                                 TextButton(onClick = {
+                                    saveDocuments(documents.map { if (it.id == doc.id) it.copy(trashed = !it.trashed) else it })
+                                    status = if (doc.trashed) "Document restauré dans la bibliothèque."
+                                             else "Document en corbeille : restaurable, le PDF reste dans Téléchargements/LeafScanner."
+                                }) { Text(if (doc.trashed) "Restaurer" else "Corbeille") }
+                                if (doc.trashed) TextButton(onClick = {
                                     saveDocuments(documents.filterNot { it.id == doc.id })
-                                    status = "Document retiré de la bibliothèque. Le PDF reste dans Téléchargements/LeafScanner."
-                                }) { Text("Retirer") }
+                                    status = "Fiche supprimée. Le PDF reste dans Téléchargements/LeafScanner."
+                                }) { Text("Supprimer la fiche") }
                             }
                             if (doc.note.isNotBlank()) Text("Note : ${doc.note}", style = MaterialTheme.typography.bodySmall)
                             if (editingDocId == doc.id) {
@@ -496,35 +958,69 @@ private fun ScannerScreen(sharedText: String) {
                     ElevatedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             SectionTitle("Carnet de codes (QR, codes-barres, liens)")
-                            Text("Garde les codes importants : colle ou tape la valeur, LeafScanner reconnaît le type. Un lien s'ouvre d'un toucher.",
+                            Text("Décode un QR ou un code-barres depuis une photo (bouton en haut), colle ou tape une valeur : type reconnu, clé EAN vérifiée. Génère aussi tes propres QR.",
                                 style = MaterialTheme.typography.bodySmall)
                             OutlinedTextField(codeLabel, { codeLabel = it }, Modifier.fillMaxWidth(), label = { Text("Nom du code") }, singleLine = true)
                             OutlinedTextField(codeValue, { codeValue = it }, Modifier.fillMaxWidth(), label = { Text("Valeur du code") })
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedTextField(wifiSsid, { wifiSsid = it }, Modifier.weight(1f),
+                                    label = { Text("Wi-Fi : nom du réseau") }, singleLine = true)
+                                OutlinedTextField(wifiPass, { wifiPass = it }, Modifier.weight(1f),
+                                    label = { Text("Mot de passe (reste local)") }, singleLine = true)
+                            }
+                            OutlinedButton(onClick = {
+                                if (wifiSsid.isBlank()) status = "Tape le nom du réseau Wi-Fi."
+                                else {
+                                    val payload = wifiPayload(wifiSsid.trim(), wifiPass)
+                                    saveCodes(listOf(SavedCode("code-${System.currentTimeMillis()}",
+                                        "Wi-Fi ${wifiSsid.trim()}", payload, "Wi-Fi", System.currentTimeMillis(),
+                                        category = "QR et codes-barres", collection = "Wi-Fi")) + codes)
+                                    wifiSsid = ""; wifiPass = ""; status = "QR Wi-Fi créé dans le carnet : touche « QR » pour l'afficher."
+                                }
+                            }) { Text("Créer un QR Wi-Fi") }
                             Button(onClick = {
                                 val value = codeValue.trim()
                                 if (value.isEmpty()) { status = "Tape ou colle la valeur du code."; return@Button }
+                                val info = classifyCode(value)
                                 saveCodes(listOf(SavedCode("code-${System.currentTimeMillis()}",
-                                    codeLabel.trim().ifBlank { guessCodeType(value) }, value,
-                                    guessCodeType(value), System.currentTimeMillis())) + codes)
-                                codeLabel = ""; codeValue = ""; status = "Code gardé dans ton carnet."
+                                    codeLabel.trim().ifBlank { info.type }, value,
+                                    info.type, System.currentTimeMillis(),
+                                    category = codeCategoryForType(info.type, value),
+                                    collection = codeCollectionForType(info.type, value))) + codes)
+                                codeLabel = ""; codeValue = ""; status = "Code gardé (${info.type} : ${info.detail})."
                             }, modifier = Modifier.fillMaxWidth()) { Text("Garder ce code") }
                         }
                     }
                 }
                 item { SearchField(codeQuery, { codeQuery = it }, "Rechercher un code…") }
-                item { ChipRow(listOf("Tous", "Favoris", "Lien", "Wi-Fi", "E-mail", "Téléphone", "Code-barres", "Texte"), codeType) { codeType = it } }
+                item { ChipRow(listOf("Tous", "Favoris", "Lien", "Wi-Fi", "E-mail", "Téléphone", "SMS", "Lieu", "Contact", "Produit", "ISBN", "Code-barres", "Texte"), codeType) { codeType = it } }
                 items(visibleCodes, key = { it.id }) { code ->
                     ElevatedCard(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 Text(code.label, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                                Text(code.type, style = MaterialTheme.typography.bodySmall)
+                                Text("${code.type} • ${code.category} / ${code.collection}", style = MaterialTheme.typography.bodySmall)
                             }
                             val wifi = parseWifi(code.value)
                             if (wifi != null) Text("Réseau Wi-Fi : ${wifi.first}" + if (wifi.second.isNotBlank()) " • mot de passe gardé dans le code" else "",
                                 style = MaterialTheme.typography.bodySmall)
                             else Text(code.value, style = MaterialTheme.typography.bodySmall)
-                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (code.note.isNotBlank()) Text("Note : ${code.note}", style = MaterialTheme.typography.bodySmall)
+                            if (editingCodeId == code.id) {
+                                Text("Corriger la catégorie (sans perdre le code) :", style = MaterialTheme.typography.bodySmall)
+                                ChipRow(UniversalThemes.map { it.name }, code.category) { target ->
+                                    saveCodes(codes.map { if (it.id == code.id) it.copy(category = target,
+                                        collection = resolveDestination(target, destinations, defaultCollection)) else it })
+                                    status = "Code rangé dans « $target »."
+                                }
+                                OutlinedTextField(codeNoteDraft, { codeNoteDraft = it }, Modifier.fillMaxWidth(),
+                                    label = { Text("Note (ex. Nutri-Score lu sur l'emballage, date limite, prix)") })
+                                Button(onClick = {
+                                    saveCodes(codes.map { if (it.id == code.id) it.copy(note = codeNoteDraft.trim()) else it })
+                                    editingCodeId = null; status = "Note du code enregistrée (rien d'inventé, que ce que tu as lu)."
+                                }) { Text("Enregistrer la note") }
+                            }
+                            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 if (code.type == "Lien") Button(onClick = { openExternal(context, code.value) }) { Text("Ouvrir") }
                                 OutlinedButton(onClick = {
                                     val clipboard = context.getSystemService(ClipboardManager::class.java)
@@ -534,6 +1030,10 @@ private fun ScannerScreen(sharedText: String) {
                                 TextButton(onClick = {
                                     saveCodes(codes.map { if (it.id == code.id) it.copy(favorite = !it.favorite) else it })
                                 }) { Text(if (code.favorite) "★" else "☆") }
+                                OutlinedButton(onClick = { qrText = code.value }) { Text("QR") }
+                                TextButton(onClick = {
+                                    editingCodeId = if (editingCodeId == code.id) null else code.id; codeNoteDraft = code.note
+                                }) { Text("Note / score") }
                                 TextButton(onClick = { shareText(context, code.label, code.value) }) { Text("Partager") }
                                 TextButton(onClick = { saveCodes(codes.filterNot { it.id == code.id }) }) { Text("Retirer") }
                             }
@@ -541,6 +1041,84 @@ private fun ScannerScreen(sharedText: String) {
                     }
                 }
                 item { Text(status, style = MaterialTheme.typography.bodySmall) }
+            }
+            qrText?.let { payload ->
+                val bmp = remember(payload) { qrBitmap(payload) }
+                AlertDialog(onDismissRequest = { qrText = null },
+                    title = { Text("QR code généré hors ligne") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (bmp != null) Image(bmp.asImageBitmap(), "QR code",
+                                Modifier.fillMaxWidth().height(260.dp), contentScale = ContentScale.Fit)
+                            Text(payload.take(160), style = MaterialTheme.typography.bodySmall)
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            if (bmp != null) {
+                                val uri = saveBitmapToPictures(context, bmp, "LeafScanner_QR_${System.currentTimeMillis()}.png")
+                                status = if (uri != null) "QR enregistré dans Images/LeafScanner." else "Enregistrement du QR impossible."
+                            }
+                            qrText = null
+                        }) { Text("Enregistrer l'image") }
+                    },
+                    dismissButton = { TextButton(onClick = { qrText = null }) { Text("Fermer") } })
+            }
+            if (showSignature) {
+                AlertDialog(onDismissRequest = { showSignature = false },
+                    title = { Text("✍️ Signature") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Dessine ta signature au doigt. Elle devient une page du document en cours.",
+                                style = MaterialTheme.typography.bodySmall)
+                            Canvas(Modifier.fillMaxWidth().height(220.dp).background(Color.White)
+                                .pointerInput(Unit) {
+                                    detectDragGestures(
+                                        onDragStart = { offset -> strokes = strokes + listOf(listOf(offset)) },
+                                        onDrag = { change, _ ->
+                                            val current = strokes.lastOrNull() ?: emptyList()
+                                            strokes = strokes.dropLast(1) + listOf(current + change.position)
+                                        })
+                                }) {
+                                strokes.forEach { stroke ->
+                                    for (i in 1 until stroke.size)
+                                        drawLine(Color.Black, stroke[i - 1], stroke[i], strokeWidth = 7f, cap = StrokeCap.Round)
+                                }
+                            }
+                            TextButton(onClick = { strokes = emptyList() }) { Text("Effacer") }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            val snapshot = strokes
+                            showSignature = false
+                            Thread {
+                                val bmp = Bitmap.createBitmap(1080, 660, Bitmap.Config.ARGB_8888)
+                                val canvas = Canvas(bmp)
+                                canvas.drawColor(android.graphics.Color.WHITE)
+                                val paint = Paint().apply {
+                                    color = android.graphics.Color.BLACK; strokeWidth = 9f
+                                    strokeCap = Paint.Cap.ROUND; isAntiAlias = true
+                                }
+                                // Échelle approximative écran -> image (3x), signature lisible en page A4.
+                                snapshot.forEach { stroke ->
+                                    for (i in 1 until stroke.size)
+                                        canvas.drawLine(stroke[i - 1].x * 3f, stroke[i - 1].y * 3f,
+                                            stroke[i].x * 3f, stroke[i].y * 3f, paint)
+                                }
+                                val uri = saveBitmapToPictures(context, bmp,
+                                    "LeafScanner_signature_${System.currentTimeMillis()}.png")
+                                bmp.recycle()
+                                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                    if (uri != null) {
+                                        savePages(pages + ScanPage(uri.toString()))
+                                        status = "Page signature ajoutée au document en cours."
+                                    } else status = "Enregistrement de la signature impossible."
+                                }
+                            }.start()
+                        }) { Text("Ajouter comme page") }
+                    },
+                    dismissButton = { TextButton(onClick = { showSignature = false }) { Text("Annuler") } })
             }
             if (confirmClearPages) ConfirmDialog(
                 "Vider les pages en cours ?",

@@ -1,7 +1,7 @@
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
 android {
  namespace = "com.leafvibe.leafscanner"; compileSdk = 35; buildToolsVersion = "35.0.0"
- defaultConfig { applicationId = "com.leafvibe.leafscanner"; minSdk = 26; targetSdk = 35; versionCode = 3; versionName = "0.3.0" }
+ defaultConfig { applicationId = "com.leafvibe.leafscanner"; minSdk = 26; targetSdk = 35; versionCode = 4; versionName = "0.4.0" }
  // Signature stable locale si la clé debug Leaf est fournie (installation par-dessus sans désinstaller).
  val leafKeystore = System.getenv("LEAF_DEBUG_KEYSTORE")?.let { file(it) }?.takeIf { it.exists() }
  signingConfigs {
@@ -20,5 +20,6 @@ dependencies {
  implementation("androidx.compose.ui:ui")
  implementation("androidx.compose.material3:material3")
  implementation("androidx.compose.foundation:foundation")
+ implementation("com.google.zxing:core:3.5.3") // QR et codes-barres hors ligne, Apache-2.0
  testImplementation("junit:junit:4.13.2")
 }
